@@ -179,6 +179,7 @@ Rate limits extracted from `token_count` events:
 ### 5. Subagents: `~/.claude/projects/{path}/{sessionId}/subagents/`
 - `agent-{hash}.jsonl` — same JSONL format as main transcript
 - `agent-{hash}.meta.json` — `{ "agentType": "general-purpose", "description": "..." }`
+- Running vs done comes from the parent transcript first (read incrementally, with the evidence sets carried across ticks and reset on rescan): a `<task-notification>` (`queue-operation` `content` or `queued_command` attachment `prompt`, `<task-id>` = subagent id) or a finished sync `tool_result` naming `agentId:` means `done`; an "Async agent launched" `tool_result` (`agentId:`) without a notification means `working`; a pending `Agent`/`Task` call keeps a recently written subagent `working`. Evidence-based `working` expires after 30 minutes without writes to the subagent transcript (`SUBAGENT_STALE_SECS`). With no evidence, a subagent transcript modified within 30 seconds (`SUBAGENT_FRESH_SECS`) is `working`.
 
 ### 6. Process tree: `ps` + `lsof`
 ```bash
