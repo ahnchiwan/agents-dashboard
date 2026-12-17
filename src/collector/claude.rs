@@ -250,7 +250,7 @@ impl ClaudeCollector {
     /// Collect PIDs of all live `claude` processes that are NOT descendants
     /// of abtop itself. Other users' non-interactive (`claude --print`)
     /// invocations are still surfaced — only abtop's own summary children
-    /// are filtered out.
+    /// and ephemeral `--no-session-persistence` workers are filtered out.
     fn find_claude_pids(process_info: &HashMap<u32, process::ProcInfo>, self_pid: u32) -> Vec<u32> {
         let mut pids = Vec::new();
         for (pid, info) in process_info {
@@ -258,6 +258,9 @@ impl ClaudeCollector {
                 continue;
             }
             if process::is_descendant_of(*pid, self_pid, process_info) {
+                continue;
+            }
+            if is_ephemeral_worker(&info.command) {
                 continue;
             }
             pids.push(*pid);
@@ -391,6 +394,13 @@ impl ClaudeCollector {
             return None;
         }
 
+        // Ephemeral workers (`--no-session-persistence`) serve subagent
+        // requests of real sessions, which already count them from their
+        // own transcripts.
+        if proc_cmd.is_some_and(is_ephemeral_worker) {
+            return None;
+        }
+
         let project_name = process::last_path_segment(&sf.cwd)
             .unwrap_or("?")
             .to_string();
@@ -430,13 +440,14 @@ impl ClaudeCollector {
             } else {
                 (0, 0)
             };
-            let delta = parse_transcript_with_state(
+            let delta = parse_transcript_with_agents(
                 tp,
                 from_offset,
                 initial_context_tokens,
                 initial_cache_read,
                 cached.as_ref().map(|c| &c.pending_question_ids),
                 cached.as_ref().map(|c| &c.chat_tools),
+                cached.as_ref().map(|c| &c.agents),
             );
 
             if let Some(mut prev) = cached {
@@ -513,6 +524,8 @@ impl ClaudeCollector {
                         prev.file_accesses.drain(..len - MAX_FILE_ACCESSES);
                     }
                     prev.pending_question_ids = delta.pending_question_ids;
+                    // The delta started from the cached evidence.
+                    prev.agents = delta.agents;
                     prev.tool_events.extend(delta.tool_events);
                     let len = prev.tool_events.len();
                     if len > MAX_TOOL_EVENTS {
@@ -557,6 +570,7 @@ impl ClaudeCollector {
             pending_question_ids: HashSet::new(),
             chat_tools: Vec::new(),
             tool_events: Vec::new(),
+            agents: SubagentEvidence::default(),
             file_accesses: Vec::new(),
         };
         let cached = self
@@ -598,7 +612,7 @@ impl ClaudeCollector {
         // Collect subagents before deriving the parent status so asynchronous
         // Agent work keeps the parent active after its tool_result has returned.
         let subagents_dir = project_dir.join(&sf.session_id).join("subagents");
-        let subagents = Self::collect_subagents(&subagents_dir);
+        let subagents = Self::collect_subagents(&subagents_dir, &cached.agents);
         let has_working_subagent = subagents.iter().any(|agent| agent.status == "working");
 
         // Status is best-effort. Signals we trust:
@@ -637,7 +651,12 @@ impl ClaudeCollector {
             // unanswered. Catches fast tools (`Bash rm ...`) that finish
             // between CPU samples, so has_active_descendant alone misses them.
             let pending_tool = !cached.current_task.is_empty();
-            let model_generating = cached.last_user_ts_ms > 0;
+            let model_generating = cached.last_user_ts_ms > 0
+                && !reported_idle_since(
+                    sf.status.as_deref(),
+                    sf.status_updated_at,
+                    cached.last_user_ts_ms,
+                );
             if waiting_for_permission || waiting_for_question {
                 SessionStatus::AwaitingInput
             } else if has_active_descendant || pending_tool || has_working_subagent {
@@ -755,7 +774,7 @@ impl ClaudeCollector {
         })
     }
 
-    fn collect_subagents(subagents_dir: &Path) -> Vec<SubAgent> {
+    fn collect_subagents(subagents_dir: &Path, evidence: &SubagentEvidence) -> Vec<SubAgent> {
         let mut subagents = Vec::new();
 
         let entries = match fs::read_dir(subagents_dir) {
@@ -822,24 +841,28 @@ impl ClaudeCollector {
                     + transcript.total_cache_create;
             }
 
-            let status = {
-                let since = std::time::SystemTime::now()
-                    .duration_since(last_activity)
-                    .unwrap_or_default();
-                if since.as_secs() < 30 {
-                    "working".to_string()
-                } else {
-                    "done".to_string()
-                }
-            };
+            let agent_id = jsonl_name
+                .strip_prefix("agent-")
+                .and_then(|n| n.strip_suffix(".jsonl"))
+                .unwrap_or_default();
+            let idle_secs = std::time::SystemTime::now()
+                .duration_since(last_activity)
+                .unwrap_or_default()
+                .as_secs();
+            let status = subagent_status(agent_id, idle_secs, evidence).to_string();
 
             // Use description as name, shorten if needed
-            let name = truncate(&description, 30);
+            let name = truncate(&description, 60);
+            let last_activity_ms = last_activity
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+                .unwrap_or(0);
 
             subagents.push(SubAgent {
                 name,
                 status,
                 tokens,
+                last_activity_ms,
             });
         }
 
@@ -1095,6 +1118,14 @@ fn discover_home_claude_config_dirs(home: &Path) -> Vec<PathBuf> {
     roots.into_iter().collect()
 }
 
+/// True for short-lived Claude workers launched with
+/// `--no-session-persistence` (proxies / SDK hosts serving subagent requests).
+/// They have no transcript of their own, so they are never listed as sessions.
+fn is_ephemeral_worker(cmd: &str) -> bool {
+    cmd.split_whitespace()
+        .any(|arg| arg == "--no-session-persistence")
+}
+
 /// Per-tick session-discovery state shared across all `load_session` calls
 /// in a single `collect_sessions` pass. Pre-parsed so each PID can reason
 /// about the sids claimed by its neighbors without re-reading every
@@ -1134,7 +1165,8 @@ fn build_discovery_context(
         // (crashed sessions) and abtop's own `claude --print` summary
         // children would otherwise inflate `pids_per_cwd` and silently
         // suppress the /clear sid override for the real session sharing
-        // that cwd.
+        // that cwd. Ephemeral `--no-session-persistence` workers are skipped
+        // for the same reason.
         let Some(info) = process_info.get(&sf.pid) else {
             continue;
         };
@@ -1142,6 +1174,9 @@ fn build_discovery_context(
             continue;
         }
         if process::is_descendant_of(sf.pid, self_pid, process_info) {
+            continue;
+        }
+        if is_ephemeral_worker(&info.command) {
             continue;
         }
         *pids_per_cwd.entry(sf.cwd.clone()).or_insert(0) += 1;
@@ -1343,8 +1378,134 @@ struct TranscriptResult {
     /// holds no matching tool_use. Incremental parses append to the cached
     /// ledger; file replacement or truncation rebuilds it from scratch.
     tool_events: Vec<ToolEvent>,
+    /// Completion evidence for subagents, read from the parent transcript.
+    /// Carried across incremental parses; rebuilt on replacement or truncation.
+    agents: SubagentEvidence,
     /// File access audit log extracted from tool_use entries.
     file_accesses: Vec<FileAccess>,
+}
+
+/// A subagent transcript modified less than this many seconds ago counts as
+/// running when the parent transcript offers no evidence either way.
+const SUBAGENT_FRESH_SECS: u64 = 30;
+/// Longest a subagent is trusted to be running on parent-transcript evidence
+/// alone (launched with no completion notification, or a pending Agent call).
+/// A subagent quiet for longer than this is treated as crashed or killed.
+const SUBAGENT_STALE_SECS: u64 = 30 * 60;
+
+/// Subagent lifecycle facts from the parent transcript. Subagent ids are the
+/// `<id>` in `subagents/agent-<id>.jsonl`.
+#[derive(Clone, Debug, Default)]
+struct SubagentEvidence {
+    /// Ids from an "Async agent launched" tool_result (`agentId: <id>`).
+    async_launched: HashSet<String>,
+    /// Ids with a `<task-notification>` (any status) or a finished sync result.
+    finished: HashSet<String>,
+    /// `Agent`/`Task` tool_use ids that have no tool_result yet.
+    pending_calls: HashSet<String>,
+}
+
+impl SubagentEvidence {
+    fn clear(&mut self) {
+        self.async_launched.clear();
+        self.finished.clear();
+        self.pending_calls.clear();
+    }
+
+    /// Record the tool_result of an `Agent`/`Task` call. An async launch
+    /// result names the subagent that is now running; any other result that
+    /// names an `agentId` is the final report of a finished subagent.
+    fn record_agent_result(&mut self, text: &str) {
+        let Some(agent_id) = agent_id_in(text) else {
+            return;
+        };
+        if text.contains("Async agent launched") {
+            self.async_launched.insert(agent_id);
+        } else {
+            self.finished.insert(agent_id);
+        }
+    }
+}
+
+/// Extract the value of the first `agentId: <id>` in a tool_result text.
+fn agent_id_in(text: &str) -> Option<String> {
+    let rest = text.split_once("agentId:")?.1.trim_start();
+    let end = rest
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+        .unwrap_or(rest.len());
+    let id = &rest[..end];
+    (!id.is_empty() && id.len() <= MAX_TOOL_ID_BYTES).then(|| id.to_string())
+}
+
+/// Record `<task-id>` values of `<task-notification>` blocks. Claude Code
+/// writes them to the parent transcript as a `queue-operation` (`content`), a
+/// `queued_command` `attachment` (`prompt`) and a synthetic `user` message.
+fn record_task_notifications(val: &Value, finished: &mut HashSet<String>) {
+    let mut scan = |text: &str| {
+        if !text.contains("<task-notification>") {
+            return;
+        }
+        for part in text.split("<task-id>").skip(1) {
+            if let Some((id, _)) = part.split_once("</task-id>") {
+                let id = id.trim();
+                if !id.is_empty() && id.len() <= MAX_TOOL_ID_BYTES {
+                    finished.insert(id.to_string());
+                }
+            }
+        }
+    };
+    match val.get("type").and_then(Value::as_str) {
+        Some("queue-operation") => {
+            if let Some(text) = val.get("content").and_then(Value::as_str) {
+                scan(text);
+            }
+        }
+        Some("attachment") => {
+            if let Some(attachment) = val.get("attachment") {
+                if attachment.get("type").and_then(Value::as_str) == Some("queued_command") {
+                    if let Some(text) = attachment.get("prompt").and_then(Value::as_str) {
+                        scan(text);
+                    }
+                }
+            }
+        }
+        Some("user") => match val.get("message").and_then(|m| m.get("content")) {
+            Some(Value::String(text)) => scan(text),
+            Some(Value::Array(blocks)) => {
+                for block in blocks {
+                    if block.get("type").and_then(Value::as_str) == Some("text") {
+                        if let Some(text) = block.get("text").and_then(Value::as_str) {
+                            scan(text);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        },
+        _ => {}
+    }
+}
+
+/// Decide `working` / `done` for one subagent from the parent transcript
+/// evidence and how long its own transcript has been quiet.
+///   1. A notification or a finished sync result -> done.
+///   2. Launched async with no notification -> working until stale.
+///   3. A pending Agent/Task call -> working until stale.
+///   4. Otherwise the plain mtime rule.
+fn subagent_status(agent_id: &str, idle_secs: u64, evidence: &SubagentEvidence) -> &'static str {
+    let running = if evidence.finished.contains(agent_id) {
+        false
+    } else if evidence.async_launched.contains(agent_id) {
+        idle_secs <= SUBAGENT_STALE_SECS
+    } else {
+        idle_secs < SUBAGENT_FRESH_SECS
+            || (!evidence.pending_calls.is_empty() && idle_secs <= SUBAGENT_STALE_SECS)
+    };
+    if running {
+        "working"
+    } else {
+        "done"
+    }
 }
 
 /// Number of tool lifecycle events kept per transcript (oldest dropped first).
@@ -1660,6 +1821,26 @@ fn parse_transcript_with_state(
     initial_question_ids: Option<&HashSet<String>>,
     initial_chat_tools: Option<&ChatTools>,
 ) -> TranscriptResult {
+    parse_transcript_with_agents(
+        path,
+        from_offset,
+        initial_context_tokens,
+        initial_cache_read,
+        initial_question_ids,
+        initial_chat_tools,
+        None,
+    )
+}
+
+fn parse_transcript_with_agents(
+    path: &Path,
+    from_offset: u64,
+    initial_context_tokens: u64,
+    initial_cache_read: u64,
+    initial_question_ids: Option<&HashSet<String>>,
+    initial_chat_tools: Option<&ChatTools>,
+    initial_agents: Option<&SubagentEvidence>,
+) -> TranscriptResult {
     let identity = file_identity(path);
     let mut result = TranscriptResult {
         model: "-".to_string(),
@@ -1699,6 +1880,11 @@ fn parse_transcript_with_state(
             Vec::new()
         },
         tool_events: Vec::new(),
+        agents: if from_offset > 0 {
+            initial_agents.cloned().unwrap_or_default()
+        } else {
+            SubagentEvidence::default()
+        },
         file_accesses: Vec::new(),
     };
 
@@ -1717,6 +1903,7 @@ fn parse_transcript_with_state(
     let effective_offset = if file_len < from_offset {
         result.pending_question_ids.clear();
         result.chat_tools.clear();
+        result.agents.clear();
         0
     } else {
         from_offset
@@ -1800,6 +1987,10 @@ fn parse_transcript_with_state(
                         .and_then(|ts| chrono::DateTime::parse_from_rfc3339(ts).ok())
                         .map(|dt| dt.timestamp_millis().max(0) as u64)
                         .unwrap_or(0);
+
+                    if line.contains("<task-notification>") {
+                        record_task_notifications(&val, &mut result.agents.finished);
+                    }
 
                     match val.get("type").and_then(|t| t.as_str()) {
                         Some("custom-title") => {
@@ -1924,6 +2115,21 @@ fn parse_transcript_with_state(
                                                 .get("name")
                                                 .and_then(|n| n.as_str())
                                                 .unwrap_or("?");
+                                            if tool == "Agent" || tool == "Task" {
+                                                if let Some(id) = item
+                                                    .get("id")
+                                                    .and_then(Value::as_str)
+                                                    .filter(|id| {
+                                                        !id.is_empty()
+                                                            && id.len() <= MAX_TOOL_ID_BYTES
+                                                    })
+                                                {
+                                                    result
+                                                        .agents
+                                                        .pending_calls
+                                                        .insert(id.to_string());
+                                                }
+                                            }
                                             if tool == "AskUserQuestion" {
                                                 if let Some(id) = item
                                                     .get("id")
@@ -2029,6 +2235,11 @@ fn parse_transcript_with_state(
                                             block.get("tool_use_id").and_then(Value::as_str)
                                         {
                                             result.pending_question_ids.remove(id);
+                                            if result.agents.pending_calls.remove(id) {
+                                                result.agents.record_agent_result(
+                                                    &tool_result_text(block.get("content")),
+                                                );
+                                            }
                                             let is_error = block
                                                 .get("is_error")
                                                 .and_then(Value::as_bool)
@@ -2148,6 +2359,19 @@ fn parse_transcript_with_state(
     result
 }
 
+/// True when Claude Code's session file reports `idle` at or after
+/// `last_user_ts_ms`: that prompt was already handled even if no assistant
+/// line followed it (e.g. a `<task-notification>` delivered after the turn
+/// ended). Only used to rule out Thinking; tool and permission signals are
+/// checked separately.
+fn reported_idle_since(
+    status: Option<&str>,
+    updated_at_ms: Option<u64>,
+    last_user_ts_ms: u64,
+) -> bool {
+    status == Some("idle") && updated_at_ms.is_some_and(|t| t >= last_user_ts_ms)
+}
+
 /// Extract a short summary from the first user message content.
 /// Handles both string content and array-of-blocks content.
 /// Encode a cwd path to match Claude Code's project directory naming.
@@ -2156,7 +2380,10 @@ fn parse_transcript_with_state(
 /// real human prompt that the model still owes a reply for. Three forms:
 ///
 /// 1. `isMeta: true` — Claude Code's explicit marker for non-prompt
-///    entries (e.g. the `<local-command-caveat>` line).
+///    entries (e.g. the `<local-command-caveat>` line), or
+///    `isCompactSummary: true` — the summary Claude Code writes after
+///    compacting the context. `/compact` ends with this line plus its
+///    local-command lines and no assistant reply.
 /// 2. `content` is an array and every block is `tool_result` — the
 ///    user-role wrapper Claude Code uses to feed tool output back to
 ///    the model. A mixed block message is treated as a real prompt so
@@ -2168,11 +2395,8 @@ fn parse_transcript_with_state(
 ///    invoke the model, so treating them as a prompt would leave
 ///    `last_user_ts_ms` stuck and pin the session in Thinking forever.
 fn is_synthetic_user_msg(entry: &Value) -> bool {
-    if entry
-        .get("isMeta")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false)
-    {
+    let flag = |key: &str| entry.get(key).and_then(|v| v.as_bool()).unwrap_or(false);
+    if flag("isMeta") || flag("isCompactSummary") {
         return true;
     }
     let Some(message) = entry.get("message") else {
@@ -2851,6 +3075,61 @@ mod tests {
             "/plugin local-command lines must not reopen the thinking window",
         );
         // Title must come from the real prompt, not the synthetic lines.
+        assert_eq!(result.initial_prompt, "hi");
+    }
+
+    #[test]
+    fn reported_idle_only_after_the_last_prompt() {
+        assert!(reported_idle_since(Some("idle"), Some(2_000), 1_000));
+        assert!(reported_idle_since(Some("idle"), Some(1_000), 1_000));
+        // A prompt sent after the idle mark is still being answered.
+        assert!(!reported_idle_since(Some("idle"), Some(1_000), 2_000));
+        assert!(!reported_idle_since(Some("busy"), Some(2_000), 1_000));
+        // Older Claude Code versions do not write the fields.
+        assert!(!reported_idle_since(None, None, 1_000));
+        assert!(!reported_idle_since(Some("idle"), None, 1_000));
+    }
+
+    #[test]
+    fn session_file_reads_status_fields() {
+        let sf: SessionFile = serde_json::from_str(
+            r#"{"pid":1,"sessionId":"s","cwd":"/","startedAt":5,"status":"idle","statusUpdatedAt":1796974926879}"#,
+        )
+        .unwrap();
+        assert_eq!(sf.status.as_deref(), Some("idle"));
+        assert_eq!(sf.status_updated_at, Some(1_796_974_926_879));
+        let old: SessionFile =
+            serde_json::from_str(r#"{"pid":1,"sessionId":"s","cwd":"/","startedAt":5}"#).unwrap();
+        assert_eq!(old.status, None);
+        assert_eq!(old.status_updated_at, None);
+    }
+
+    #[test]
+    fn test_parse_transcript_compact_does_not_open_thinking_window() {
+        // Regression: `/compact` writes the compact summary as a user-role
+        // line (isCompactSummary) followed by the local-command lines and no
+        // assistant reply. The summary line pinned the session in Thinking.
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        write_lines(
+            &mut file,
+            &[
+                r#"{"type":"user","timestamp":"2026-03-28T15:00:00Z","message":{"role":"user","content":"hi"}}"#,
+                r#"{"type":"assistant","timestamp":"2026-03-28T15:00:01Z","message":{"model":"claude-sonnet-4-6","usage":{"input_tokens":1,"output_tokens":1,"cache_read_input_tokens":0,"cache_creation_input_tokens":0},"content":[{"type":"text","text":"hello"}]}}"#,
+                r#"{"type":"system","subtype":"compact_boundary","timestamp":"2026-03-28T15:02:00Z","content":"Conversation compacted","compactMetadata":{"trigger":"manual"}}"#,
+                r#"{"type":"user","timestamp":"2026-03-28T15:02:00Z","isCompactSummary":true,"isVisibleInTranscriptOnly":true,"message":{"role":"user","content":"This session is being continued from a previous conversation that ran out of context."}}"#,
+                r#"{"type":"user","timestamp":"2026-03-28T15:01:00Z","isMeta":true,"message":{"role":"user","content":"<local-command-caveat>Caveat: ...</local-command-caveat>"}}"#,
+                r#"{"type":"user","timestamp":"2026-03-28T15:01:00Z","message":{"role":"user","content":"<command-name>/compact</command-name>\n<command-message>compact</command-message>"}}"#,
+                r#"{"type":"user","timestamp":"2026-03-28T15:02:01Z","message":{"role":"user","content":"<local-command-stdout>Compacted</local-command-stdout>"}}"#,
+            ],
+        );
+
+        let result = parse_transcript(file.path(), 0);
+
+        assert!(result.saw_turn);
+        assert_eq!(
+            result.last_user_ts_ms, 0,
+            "the compact summary must not reopen the thinking window",
+        );
         assert_eq!(result.initial_prompt, "hi");
     }
 
@@ -5275,6 +5554,182 @@ n/Users/bob/.claude-alt/projects/-Users-bob-project/session.jsonl
         );
     }
 
+    const EV_PROMPT: &str = r#"{"type":"user","timestamp":"2026-03-28T15:00:00Z","message":{"role":"user","content":"build"}}"#;
+    const EV_CALL: &str = r#"{"type":"assistant","timestamp":"2026-03-28T15:00:05Z","message":{"model":"claude-sonnet-4-6","usage":{"input_tokens":1,"output_tokens":1},"content":[{"type":"tool_use","name":"Agent","id":"t1","input":{"prompt":"b"}}]}}"#;
+    const EV_IDLE: &str = r#"{"type":"assistant","timestamp":"2026-03-28T15:00:07Z","message":{"model":"claude-sonnet-4-6","usage":{"input_tokens":1,"output_tokens":1},"content":[{"type":"text","text":"Waiting."}]}}"#;
+    const EV_ASYNC_LAUNCH: &str = r#"{"type":"user","timestamp":"2026-03-28T15:00:06Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":[{"type":"text","text":"Async agent launched successfully.\nagentId: child-1\nrunning"}]}]}}"#;
+    const EV_SYNC_RESULT: &str = r#"{"type":"user","timestamp":"2026-03-28T15:09:00Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":[{"type":"text","text":"Final report."}]}]}}"#;
+    const EV_SYNC_RESULT_WITH_ID: &str = r#"{"type":"user","timestamp":"2026-03-28T15:09:00Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":[{"type":"text","text":"Final report.\nagentId: child-1 (use SendMessage to continue)"}]}]}}"#;
+    const EV_NOTIFICATION: &str = r#"{"type":"queue-operation","operation":"enqueue","timestamp":"2026-03-28T15:10:00Z","sessionId":"subagent-evidence","content":"<task-notification>\n<task-id>child-1</task-id>\n<status>completed</status>\n</task-notification>"}"#;
+
+    /// A live parent session with one subagent (`child-1`) whose transcript
+    /// age the test chooses. The collector persists across `load` calls so
+    /// incremental parsing is exercised.
+    struct SubagentFixture {
+        _temp: tempfile::TempDir,
+        config: ConfigDir,
+        session_path: PathBuf,
+        transcript: PathBuf,
+        process_info: HashMap<u32, ProcInfo>,
+        collector: ClaudeCollector,
+    }
+
+    impl SubagentFixture {
+        fn new(parent_lines: &[&str], subagent_age_secs: i64) -> Self {
+            let temp = tempfile::tempdir().unwrap();
+            let profile = temp.path().join(".claude");
+            let cwd = temp.path().join("repo");
+            std::fs::create_dir_all(profile.join("sessions")).unwrap();
+            std::fs::create_dir_all(&cwd).unwrap();
+            let pid = 9120;
+            let sid = "subagent-evidence";
+            let session_path = profile.join("sessions").join(format!("{}.json", pid));
+            write_session_file(&session_path, pid, sid, &cwd);
+
+            let project_dir = profile
+                .join("projects")
+                .join(encode_cwd_path(cwd.to_str().unwrap()));
+            let subagents_dir = project_dir.join(sid).join("subagents");
+            std::fs::create_dir_all(&subagents_dir).unwrap();
+            let transcript = project_dir.join(format!("{}.jsonl", sid));
+            std::fs::write(&transcript, parent_lines.join("\n") + "\n").unwrap();
+            std::fs::write(
+                subagents_dir.join("agent-child-1.meta.json"),
+                r#"{"agentType":"general-purpose","description":"build"}"#,
+            )
+            .unwrap();
+            let sub = subagents_dir.join("agent-child-1.jsonl");
+            std::fs::write(&sub, format!("{}\n", EV_PROMPT)).unwrap();
+            set_mtime(&sub, -subagent_age_secs);
+
+            let config = ConfigDir::new(profile);
+            let mut collector = ClaudeCollector::new();
+            collector.config_dirs = vec![config.clone()];
+            SubagentFixture {
+                _temp: temp,
+                config,
+                session_path,
+                transcript,
+                process_info: make_proc_info(pid, "claude"),
+                collector,
+            }
+        }
+
+        fn append(&self, line: &str) {
+            use std::io::Write as _;
+            let mut file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&self.transcript)
+                .unwrap();
+            writeln!(file, "{}", line).unwrap();
+        }
+
+        fn load(&mut self) -> AgentSession {
+            let paths = vec![(self.session_path.clone(), self.config.clone())];
+            let ctx = build_discovery_context(&paths, &self.process_info, 0);
+            let mut sessions = self.collector.load_session_paths(
+                &paths,
+                &self.process_info,
+                &HashMap::new(),
+                &HashMap::new(),
+                &ctx,
+            );
+            assert_eq!(sessions.len(), 1);
+            let session = sessions.remove(0);
+            assert_eq!(session.subagents.len(), 1);
+            session
+        }
+    }
+
+    #[test]
+    fn subagent_async_launch_without_notification_stays_working_when_quiet() {
+        let mut fx = SubagentFixture::new(&[EV_PROMPT, EV_CALL, EV_ASYNC_LAUNCH, EV_IDLE], 5 * 60);
+        let session = fx.load();
+        assert_eq!(session.subagents[0].status, "working");
+        assert_eq!(session.status, SessionStatus::Executing);
+    }
+
+    #[test]
+    fn subagent_async_notification_marks_done_even_when_fresh() {
+        let mut fx = SubagentFixture::new(
+            &[
+                EV_PROMPT,
+                EV_CALL,
+                EV_ASYNC_LAUNCH,
+                EV_IDLE,
+                EV_NOTIFICATION,
+            ],
+            0,
+        );
+        let session = fx.load();
+        assert_eq!(session.subagents[0].status, "done");
+        assert_ne!(session.status, SessionStatus::Executing);
+    }
+
+    #[test]
+    fn subagent_async_launch_without_notification_is_done_when_stale() {
+        let mut fx = SubagentFixture::new(&[EV_PROMPT, EV_CALL, EV_ASYNC_LAUNCH, EV_IDLE], 40 * 60);
+        assert_eq!(fx.load().subagents[0].status, "done");
+    }
+
+    #[test]
+    fn subagent_sync_pending_call_is_working_until_result() {
+        let mut fx = SubagentFixture::new(&[EV_PROMPT, EV_CALL], 2 * 60);
+        let session = fx.load();
+        assert_eq!(session.subagents[0].status, "working");
+        assert_eq!(session.status, SessionStatus::Executing);
+
+        // The result arrives: no pending call is left, so the 2 minute old
+        // transcript falls back to the plain 30 s rule.
+        fx.append(EV_SYNC_RESULT);
+        assert_eq!(fx.load().subagents[0].status, "done");
+    }
+
+    #[test]
+    fn subagent_sync_result_naming_agent_id_marks_done() {
+        let mut fx = SubagentFixture::new(&[EV_PROMPT, EV_CALL], 0);
+        assert_eq!(fx.load().subagents[0].status, "working");
+        fx.append(EV_SYNC_RESULT_WITH_ID);
+        assert_eq!(fx.load().subagents[0].status, "done");
+    }
+
+    #[test]
+    fn subagent_without_evidence_uses_mtime_rule() {
+        let mut fresh = SubagentFixture::new(&[EV_PROMPT, EV_IDLE], 0);
+        assert_eq!(fresh.load().subagents[0].status, "working");
+        let mut quiet = SubagentFixture::new(&[EV_PROMPT, EV_IDLE], 2 * 60);
+        assert_eq!(quiet.load().subagents[0].status, "done");
+    }
+
+    #[test]
+    fn subagent_notification_appended_later_is_picked_up_incrementally() {
+        let mut fx = SubagentFixture::new(&[EV_PROMPT, EV_CALL, EV_ASYNC_LAUNCH, EV_IDLE], 5 * 60);
+        assert_eq!(fx.load().subagents[0].status, "working");
+        fx.append(EV_NOTIFICATION);
+        assert_eq!(fx.load().subagents[0].status, "done");
+    }
+
+    #[test]
+    fn subagent_evidence_resets_when_transcript_is_rewritten_shorter() {
+        let mut fx = SubagentFixture::new(
+            &[
+                EV_PROMPT,
+                EV_CALL,
+                EV_ASYNC_LAUNCH,
+                EV_IDLE,
+                EV_NOTIFICATION,
+            ],
+            5 * 60,
+        );
+        assert_eq!(fx.load().subagents[0].status, "done");
+        std::fs::write(
+            &fx.transcript,
+            [EV_PROMPT, EV_CALL, EV_ASYNC_LAUNCH].join("\n") + "\n",
+        )
+        .unwrap();
+        assert_eq!(fx.load().subagents[0].status, "working");
+    }
+
     #[test]
     fn test_load_session_overrides_sid_after_clear() {
         // Reproduces issue #68: session file still points at the PID's initial
@@ -5599,6 +6054,94 @@ n/Users/bob/.claude-alt/projects/-Users-bob-project/session.jsonl
             "user-launched `claude --print` must be surfaced",
         );
         assert_eq!(sessions[0].session_id, user_print_sid);
+    }
+
+    #[test]
+    fn test_load_session_drops_no_session_persistence_worker() {
+        // Proxy/SDK hosts run short-lived `claude -p --no-session-persistence`
+        // workers in the same cwd as real sessions. They must not be listed,
+        // must not inflate `pids_per_cwd`, and must not claim a sid, while an
+        // interactive session and a user `claude --print` session survive.
+        let temp = tempfile::tempdir().unwrap();
+        let profile = temp.path().join(".claude");
+        let sessions_dir = profile.join("sessions");
+        let projects = profile.join("projects");
+        let cwd = temp.path().join("repo");
+        std::fs::create_dir_all(&sessions_dir).unwrap();
+        std::fs::create_dir_all(&projects).unwrap();
+        std::fs::create_dir_all(&cwd).unwrap();
+
+        let abtop_pid = 9999u32;
+        let interactive = (7070u32, "interactive-sid", "claude");
+        let user_print = (7071u32, "user-print-sid", "claude --print user-script");
+        let worker = (
+            7072u32,
+            "worker-sid",
+            "claude -p --output-format stream-json --input-format stream-json \
+             --include-partial-messages --verbose --no-session-persistence",
+        );
+
+        let config = ConfigDir::new(profile.clone());
+        let mut process_info = HashMap::new();
+        process_info.insert(
+            abtop_pid,
+            ProcInfo {
+                pid: abtop_pid,
+                ppid: 1,
+                rss_kb: 1024,
+                cpu_pct: 0.0,
+                command: "abtop".to_string(),
+            },
+        );
+        let mut session_paths = Vec::new();
+        for (pid, sid, command) in [interactive, user_print, worker] {
+            let path = sessions_dir.join(format!("{}.json", pid));
+            write_session_file(&path, pid, sid, &cwd);
+            if sid != "worker-sid" {
+                write_transcript(&projects, &cwd, sid, "prompt");
+            }
+            process_info.insert(
+                pid,
+                ProcInfo {
+                    pid,
+                    ppid: 1,
+                    rss_kb: 512,
+                    cpu_pct: 0.0,
+                    command: command.to_string(),
+                },
+            );
+            session_paths.push((path, config.clone()));
+        }
+
+        assert_eq!(
+            ClaudeCollector::find_claude_pids(&process_info, abtop_pid).len(),
+            2,
+            "worker PID must not be a discovery candidate",
+        );
+
+        let mut collector = ClaudeCollector::new();
+        collector.config_dirs = vec![config];
+        let ctx = build_discovery_context(&session_paths, &process_info, abtop_pid);
+        assert_eq!(
+            ctx.pids_per_cwd.get(cwd.to_str().unwrap()).copied(),
+            Some(2),
+            "worker must not inflate pids_per_cwd",
+        );
+        assert!(
+            !ctx.claimed_sids_by_pid.contains_key(&worker.0),
+            "worker PID must not claim a sid",
+        );
+
+        let sessions = collector.load_session_paths(
+            &session_paths,
+            &process_info,
+            &HashMap::new(),
+            &HashMap::new(),
+            &ctx,
+        );
+        let mut sids: Vec<&str> = sessions.iter().map(|s| s.session_id.as_str()).collect();
+        sids.sort_unstable();
+        assert_eq!(sids, vec!["interactive-sid", "user-print-sid"]);
     }
 
     #[test]

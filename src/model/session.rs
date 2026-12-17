@@ -103,6 +103,8 @@ pub struct SubAgent {
     pub name: String,
     pub status: String,
     pub tokens: u64,
+    /// Last write to the subagent transcript (ms since epoch, 0 if unknown).
+    pub last_activity_ms: u64,
 }
 
 /// A single tool invocation from a session transcript.
@@ -336,6 +338,13 @@ pub struct SessionFile {
     /// such as conversation title generation.
     #[serde(default)]
     pub entrypoint: Option<String>,
+    /// Claude Code's own activity state ("idle", "busy", ...), when the
+    /// running version writes it.
+    #[serde(default)]
+    pub status: Option<String>,
+    /// When `status` was last written (ms since epoch).
+    #[serde(default, rename = "statusUpdatedAt")]
+    pub status_updated_at: Option<u64>,
 }
 
 impl SessionFile {
@@ -349,6 +358,9 @@ impl SessionFile {
     pub fn sanitize(&mut self) {
         truncate_string(&mut self.session_id, 256);
         truncate_string(&mut self.cwd, 4096);
+        if let Some(status) = self.status.as_mut() {
+            truncate_string(status, 64);
+        }
     }
 }
 

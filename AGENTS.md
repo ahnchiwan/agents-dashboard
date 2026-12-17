@@ -104,6 +104,7 @@ Session file format:
 - ~170 bytes. Created on start, deleted on exit.
 - Verify PID alive with shared `ps` data containing a `claude` binary.
 - Skip sessions whose PID descends from abtop's own `claude --print` summary children without hiding user-spawned non-interactive sessions.
+- Skip ephemeral workers whose command line contains `--no-session-persistence` (proxy/SDK-host workers with no transcript; their subagents are counted from the parent session's transcript). They are excluded from PID discovery, `pids_per_cwd`, and session loading.
 
 ### 2. Claude Code transcript: `{config-root}/projects/{encoded-path}/{sessionId}.jsonl`
 Path encoding: `/Users/foo/bar` → `-Users-foo-bar`
@@ -178,6 +179,7 @@ Rate limits extracted from `token_count` events:
 ### 5. Subagents: `~/.claude/projects/{path}/{sessionId}/subagents/`
 - `agent-{hash}.jsonl` — same JSONL format as main transcript
 - `agent-{hash}.meta.json` — `{ "agentType": "general-purpose", "description": "..." }`
+- Running vs done comes from the parent transcript first (read incrementally, with the evidence sets carried across ticks and reset on rescan): a `<task-notification>` (`queue-operation` `content` or `queued_command` attachment `prompt`, `<task-id>` = subagent id) or a finished sync `tool_result` naming `agentId:` means `done`; an "Async agent launched" `tool_result` (`agentId:`) without a notification means `working`; a pending `Agent`/`Task` call keeps a recently written subagent `working`. Evidence-based `working` expires after 30 minutes without writes to the subagent transcript (`SUBAGENT_STALE_SECS`). With no evidence, a subagent transcript modified within 30 seconds (`SUBAGENT_FRESH_SECS`) is `working`.
 
 ### 6. Process tree: `ps` + `lsof`
 ```bash
@@ -361,6 +363,12 @@ Order (most specific first), mutually exclusive by controlling tty:
    then AppleScript selects the session whose `tty` matches and brings its
    window/app to the front. First call triggers a one-time macOS Automation
    permission prompt; until granted, `osascript` exits non-zero → `Failed`.
+
+`--json-stream` also accepts `jump <pid>` lines on stdin (parsed by `parse_stream_command` in `lib.rs`).
+The pid must be a session pid of the stream's own `App`; the stream loop then calls
+`jump::select_pane_for_pid` (`jump/tmux.rs`), which works without `$TMUX` and only runs
+`select-window` / `select-pane` (no `switch-client`). Nothing is written to stdout and
+failures are silent; stdin EOF does not stop the stream.
 
 Parsing/registry logic is unit-tested in `jump/mod.rs`; the thin `ps`/`osascript`/
 `tmux` I/O wrappers are verified manually.

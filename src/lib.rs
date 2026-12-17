@@ -78,7 +78,7 @@ use crossterm::terminal::{
 };
 use crossterm::ExecutableCommand;
 use ratatui::prelude::*;
-use std::io::{self, stdout};
+use std::io::{self, stdout, BufRead};
 use std::time::Duration;
 
 /// Construct a headless `App` from loaded config + theme. Shared by the
@@ -153,6 +153,44 @@ pub fn run() -> io::Result<()> {
     let demo_mode = std::env::args().any(|a| a == "--demo");
     let exit_on_jump = std::env::args().any(|a| a == "--exit-on-jump");
     let mouse_capture = should_enable_mouse_capture(std::env::args());
+
+    // --json-stream flag: print one compact JSON snapshot per line, forever.
+    // Meant for a remote viewer that keeps one SSH session open; it exits
+    // when stdout closes (the viewer disconnected).
+    if std::env::args().any(|a| a == "--json-stream") {
+        let args: Vec<String> = std::env::args().collect();
+        let interval_ms = stream_interval_ms(&args).unwrap_or_else(|msg| {
+            eprintln!("{msg}");
+            std::process::exit(2);
+        });
+        let mut app = build_app(initial_theme.unwrap_or_default(), &cfg);
+        if demo_mode {
+            demo::populate_demo(&mut app);
+        }
+        let commands = spawn_stdin_commands(io::stdin());
+        let mut out = stdout().lock();
+        let result = write_json_stream(
+            &mut out,
+            Duration::from_millis(interval_ms),
+            &commands,
+            &mut app,
+            |app| {
+                if !demo_mode {
+                    app.tick_no_summaries();
+                }
+                app.to_snapshot(interval_ms)
+            },
+            |app, StreamCommand::Jump(pid)| {
+                if let Some(target) = jump_target_pid(&app.sessions, pid) {
+                    let _ = jump::select_pane_for_pid(target);
+                }
+            },
+        );
+        return match result {
+            Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+            other => other,
+        };
+    }
 
     // --json flag: print a machine-readable JSON snapshot and exit.
     // Single tick, no summary subprocesses. Useful for scripting and as a
@@ -573,6 +611,116 @@ To update, run this in your agents-dashboard checkout:
   git pull
   cargo install --path .";
 
+/// Default and smallest `--json-stream` interval, in milliseconds.
+const STREAM_DEFAULT_INTERVAL_MS: u64 = 2_000;
+const STREAM_MIN_INTERVAL_MS: u64 = 500;
+
+/// `--interval <ms>` for `--json-stream`.
+fn stream_interval_ms(args: &[String]) -> Result<u64, String> {
+    let Some(pos) = args.iter().position(|a| a == "--interval") else {
+        return Ok(STREAM_DEFAULT_INTERVAL_MS);
+    };
+    let value = args
+        .get(pos + 1)
+        .ok_or("--interval requires a value in milliseconds")?;
+    let ms: u64 = value
+        .parse()
+        .map_err(|_| format!("invalid --interval '{value}'"))?;
+    if ms < STREAM_MIN_INTERVAL_MS {
+        return Err(format!(
+            "--interval must be at least {STREAM_MIN_INTERVAL_MS} ms"
+        ));
+    }
+    Ok(ms)
+}
+
+/// A command a `--json-stream` viewer sends on stdin, one per line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StreamCommand {
+    /// `jump <pid>`: focus the tmux pane that hosts a listed session.
+    Jump(u32),
+}
+
+/// Parse one stdin line (`jump <pid>`); anything else is ignored.
+fn parse_stream_command(line: &str) -> Option<StreamCommand> {
+    let mut words = line.split_whitespace();
+    if words.next()? != "jump" {
+        return None;
+    }
+    let pid = words.next()?;
+    if words.next().is_some() || !pid.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    pid.parse().ok().map(StreamCommand::Jump)
+}
+
+/// The process to focus for `pid`, only when `pid` belongs to a listed
+/// session. Like the TUI jump, sessions without a uniquely matched terminal
+/// process (`jump_pid` is `None`) are not acted on.
+fn jump_target_pid(sessions: &[model::AgentSession], pid: u32) -> Option<u32> {
+    sessions.iter().find(|s| s.pid == pid)?.jump_pid
+}
+
+/// Read stdin commands on a background thread. The thread ends at EOF or on a
+/// read error; the receiver then reports `Disconnected`, which the stream
+/// loop treats as "no more commands", not as a reason to stop.
+fn spawn_stdin_commands<R>(input: R) -> std::sync::mpsc::Receiver<StreamCommand>
+where
+    R: io::Read + Send + 'static,
+{
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in io::BufReader::new(input).lines().map_while(Result::ok) {
+            if let Some(cmd) = parse_stream_command(&line) {
+                if tx.send(cmd).is_err() {
+                    break;
+                }
+            }
+        }
+    });
+    rx
+}
+
+/// Write `next(state)` as one compact JSON line, flush, then spend `interval`
+/// handling commands from `commands` as they arrive, and repeat. Returns only
+/// when writing fails, e.g. with `BrokenPipe` once the reader has gone away.
+/// A closed command channel (stdin EOF) does not stop the stream.
+fn write_json_stream<W, S, T, N, H>(
+    out: &mut W,
+    interval: Duration,
+    commands: &std::sync::mpsc::Receiver<StreamCommand>,
+    state: &mut S,
+    mut next: N,
+    mut handle: H,
+) -> io::Result<()>
+where
+    W: io::Write,
+    T: serde::Serialize,
+    N: FnMut(&mut S) -> T,
+    H: FnMut(&mut S, StreamCommand),
+{
+    use std::sync::mpsc::RecvTimeoutError;
+    use std::time::Instant;
+
+    loop {
+        serde_json::to_writer(&mut *out, &next(state)).map_err(io::Error::from)?;
+        out.write_all(b"\n")?;
+        out.flush()?;
+        let deadline = Instant::now() + interval;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            match commands.recv_timeout(remaining) {
+                Ok(cmd) => handle(state, cmd),
+                Err(RecvTimeoutError::Timeout) => break,
+                Err(RecvTimeoutError::Disconnected) => {
+                    std::thread::sleep(remaining);
+                    break;
+                }
+            }
+        }
+    }
+}
+
 fn run_update() -> io::Result<()> {
     eprintln!(
         "agents-dashboard {}\n\n{UPDATE_HELP}",
@@ -596,6 +744,194 @@ mod tests {
     use super::*;
     use crossterm::event::{KeyEvent, KeyModifiers};
     use ratatui::backend::TestBackend;
+
+    fn args(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn stream_interval_defaults_and_validates() {
+        assert_eq!(
+            stream_interval_ms(&args(&["abtop", "--json-stream"])),
+            Ok(STREAM_DEFAULT_INTERVAL_MS)
+        );
+        assert_eq!(
+            stream_interval_ms(&args(&["abtop", "--json-stream", "--interval", "750"])),
+            Ok(750)
+        );
+        assert!(stream_interval_ms(&args(&["abtop", "--interval"])).is_err());
+        assert!(stream_interval_ms(&args(&["abtop", "--interval", "fast"])).is_err());
+        assert!(stream_interval_ms(&args(&["abtop", "--interval", "100"])).is_err());
+    }
+
+    /// Accepts `lines` newline-terminated writes, then fails like a closed pipe.
+    struct ClosingPipe {
+        buf: Vec<u8>,
+        lines: usize,
+    }
+
+    impl io::Write for ClosingPipe {
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+            if self.buf.iter().filter(|&&b| b == b'\n').count() >= self.lines {
+                return Err(io::Error::from(io::ErrorKind::BrokenPipe));
+            }
+            self.buf.extend_from_slice(data);
+            Ok(data.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn json_stream_writes_one_snapshot_per_line_until_the_pipe_closes() {
+        let mut app = App::new_with_config(
+            theme::Theme::default(),
+            &[],
+            config::PanelVisibility::default(),
+        );
+        demo::populate_demo(&mut app);
+        let mut pipe = ClosingPipe {
+            buf: Vec::new(),
+            lines: 3,
+        };
+        let (_tx, rx) = std::sync::mpsc::channel();
+        let err = write_json_stream(
+            &mut pipe,
+            Duration::ZERO,
+            &rx,
+            &mut app,
+            |app| app.to_snapshot(2_000),
+            |_, _| {},
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+        let text = String::from_utf8(pipe.buf).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 3);
+        for line in lines {
+            let v: serde_json::Value = serde_json::from_str(line).unwrap();
+            assert!(v["sessions"].as_array().is_some_and(|s| !s.is_empty()));
+            assert!(v.get("generated_at_ms").is_some());
+        }
+    }
+
+    #[test]
+    fn json_stream_handles_commands_between_snapshots() {
+        let mut app = App::new_with_config(
+            theme::Theme::default(),
+            &[],
+            config::PanelVisibility::default(),
+        );
+        demo::populate_demo(&mut app);
+        let mut pipe = ClosingPipe {
+            buf: Vec::new(),
+            lines: 3,
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(StreamCommand::Jump(7336)).unwrap();
+        let mut handled = Vec::new();
+        let err = write_json_stream(
+            &mut pipe,
+            Duration::from_millis(20),
+            &rx,
+            &mut app,
+            |app| app.to_snapshot(20),
+            |_, cmd| handled.push(cmd),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+        assert_eq!(handled, [StreamCommand::Jump(7336)]);
+        assert_eq!(String::from_utf8(pipe.buf).unwrap().lines().count(), 3);
+    }
+
+    #[test]
+    fn json_stream_keeps_running_after_stdin_eof() {
+        let mut app = App::new_with_config(
+            theme::Theme::default(),
+            &[],
+            config::PanelVisibility::default(),
+        );
+        demo::populate_demo(&mut app);
+        let mut pipe = ClosingPipe {
+            buf: Vec::new(),
+            lines: 3,
+        };
+        // An empty stdin ends the reader thread immediately (EOF).
+        let rx = spawn_stdin_commands(io::empty());
+        let started = std::time::Instant::now();
+        let err = write_json_stream(
+            &mut pipe,
+            Duration::from_millis(20),
+            &rx,
+            &mut app,
+            |app| app.to_snapshot(20),
+            |_, _| panic!("no command expected"),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+        assert_eq!(String::from_utf8(pipe.buf).unwrap().lines().count(), 3);
+        // The cadence is kept even though the command channel is closed.
+        assert!(started.elapsed() >= Duration::from_millis(40));
+    }
+
+    #[test]
+    fn stdin_reader_forwards_only_valid_commands() {
+        let input = io::Cursor::new(b"jump 12\nbogus\njump x\n  jump 34  \n".to_vec());
+        let rx = spawn_stdin_commands(input);
+        let got: Vec<StreamCommand> = rx.iter().collect();
+        assert_eq!(got, [StreamCommand::Jump(12), StreamCommand::Jump(34)]);
+    }
+
+    #[test]
+    fn parse_stream_command_accepts_only_jump_with_one_u32_pid() {
+        assert_eq!(
+            parse_stream_command("jump 123"),
+            Some(StreamCommand::Jump(123))
+        );
+        assert_eq!(
+            parse_stream_command("  jump   123\r\n"),
+            Some(StreamCommand::Jump(123))
+        );
+        assert_eq!(
+            parse_stream_command("jump 4294967295"),
+            Some(StreamCommand::Jump(u32::MAX))
+        );
+        for bad in [
+            "",
+            "jump",
+            "jump x",
+            "jump -1",
+            "jump +1",
+            "jump 1 2",
+            "jump 4294967296",
+            "Jump 1",
+            "kill 1",
+            "jump1",
+        ] {
+            assert_eq!(parse_stream_command(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn jump_target_pid_only_allows_listed_sessions() {
+        let mut app = App::new_with_config(
+            theme::Theme::default(),
+            &[],
+            config::PanelVisibility::default(),
+        );
+        demo::populate_demo(&mut app);
+        let listed = app.sessions[0].pid;
+        let jump_pid = app.sessions[0].jump_pid;
+        assert!(jump_pid.is_some());
+        assert_eq!(jump_target_pid(&app.sessions, listed), jump_pid);
+        // A pid that is not a session pid is rejected.
+        let unlisted = app.sessions.iter().map(|s| s.pid).max().unwrap() + 1;
+        assert_eq!(jump_target_pid(&app.sessions, unlisted), None);
+        // A session without a uniquely matched process is not acted on.
+        app.sessions[0].jump_pid = None;
+        assert_eq!(jump_target_pid(&app.sessions, listed), None);
+    }
 
     #[test]
     fn mouse_capture_defaults_off_and_last_explicit_option_wins() {

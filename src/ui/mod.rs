@@ -857,6 +857,7 @@ mod tests {
                         name: format!("Worker {i}"),
                         status: "working".into(),
                         tokens: 100,
+                        last_activity_ms: 0,
                     }];
                     session
                 })

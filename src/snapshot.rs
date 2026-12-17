@@ -80,6 +80,25 @@ pub struct SubAgentView {
     pub status: String,
     /// Tokens attributed to this subagent.
     pub tokens: u64,
+    /// Last write to the subagent transcript (ms since epoch, 0 if unknown).
+    pub last_activity_ms: u64,
+}
+
+/// Up to 16 subagents: running ones are always kept, the rest are the most
+/// recently active. Finished ones come first (oldest first), then running.
+fn recent_subagents(subagents: &[crate::model::SubAgent]) -> Vec<SubAgentView> {
+    let mut sorted: Vec<&crate::model::SubAgent> = subagents.iter().collect();
+    sorted.sort_by_key(|a| (a.status == "working", a.last_activity_ms));
+    let skip = sorted.len().saturating_sub(16);
+    sorted[skip..]
+        .iter()
+        .map(|a| SubAgentView {
+            name: a.name.clone(),
+            status: a.status.clone(),
+            tokens: a.tokens,
+            last_activity_ms: a.last_activity_ms,
+        })
+        .collect()
 }
 
 /// A single session, flattened and curated for JSON consumers.
@@ -96,6 +115,9 @@ pub struct SessionView {
     pub session_id: String,
     /// Project / workspace name (usually the basename of `cwd`).
     pub project_name: String,
+    /// User- or agent-assigned session name (e.g. from `/rename`); empty when
+    /// the session has no name.
+    pub session_name: String,
     /// Absolute working directory of the session.
     pub cwd: String,
     /// Home-abbreviated config root (e.g. "~/.claude", "~/.codex").
@@ -230,6 +252,7 @@ impl App {
                 pid: s.pid,
                 session_id: s.session_id.clone(),
                 project_name: s.project_name.clone(),
+                session_name: s.session_name.clone(),
                 cwd: s.cwd.clone(),
                 config_root: s.config_root.clone(),
                 status: s.status.clone(),
@@ -255,14 +278,7 @@ impl App {
                 children: s.children.clone(),
                 compaction_count: s.compaction_count,
                 token_history: tail(&s.token_history, 64),
-                subagents: tail(&s.subagents, 16)
-                    .iter()
-                    .map(|a| SubAgentView {
-                        name: a.name.clone(),
-                        status: a.status.clone(),
-                        tokens: a.tokens,
-                    })
-                    .collect(),
+                subagents: recent_subagents(&s.subagents),
                 tool_calls: tail(&s.tool_calls, 24)
                     .iter()
                     .map(|t| ToolCallView {
@@ -385,6 +401,39 @@ mod tests {
                 assert!(m.role == "user" || m.role == "assistant");
             }
         }
+    }
+
+    #[test]
+    fn snapshot_serializes_session_name() {
+        let mut app = demo_app();
+        app.sessions[0].session_name = "My renamed session".into();
+        app.sessions[1].session_name = String::new();
+        let value = serde_json::to_value(app.to_snapshot(2_000)).unwrap();
+        assert_eq!(value["sessions"][0]["session_name"], "My renamed session");
+        assert_eq!(value["sessions"][1]["session_name"], "");
+    }
+
+    #[test]
+    fn snapshot_keeps_running_and_the_most_recent_subagents() {
+        use crate::model::SubAgent;
+        let agent = |i: u64| SubAgent {
+            name: format!("agent {i}"),
+            status: if i == 3 { "working" } else { "done" }.into(),
+            tokens: i,
+            last_activity_ms: 1_000 + i,
+        };
+        let mut app = demo_app();
+        // Collector order is arbitrary; put the newest first.
+        app.sessions[0].subagents = (0..20).rev().map(agent).collect();
+        let value = serde_json::to_value(app.to_snapshot(2_000)).unwrap();
+        let subs = value["sessions"][0]["subagents"].as_array().unwrap();
+        assert_eq!(subs.len(), 16);
+        // The old running agent 3 is kept; finished agents 5..=19 fill the rest.
+        assert_eq!(subs[0]["name"], "agent 5");
+        assert_eq!(subs[14]["name"], "agent 19");
+        assert_eq!(subs[14]["last_activity_ms"], 1_019);
+        assert_eq!(subs[15]["name"], "agent 3");
+        assert_eq!(subs[15]["status"], "working");
     }
 
     #[test]

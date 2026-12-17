@@ -66,12 +66,14 @@ pub fn populate_demo(app: &mut App) {
 
                     status: "done".into(),
                     tokens: 12_400,
+                    last_activity_ms: 0,
                 },
                 SubAgent {
                     name: "Run integration tests".into(),
 
                     status: "working".into(),
                     tokens: 8_200,
+                    last_activity_ms: 0,
                 },
             ],
             mem_file_count: 4,

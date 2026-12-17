@@ -16,6 +16,7 @@ This project is a fork of [graykode/abtop](https://github.com/graykode/abtop) (M
 - **Session Archive**: browse past Claude and Codex sessions and resume one in a new tmux window.
 - **New Session**: choose an agent, a model, and a path, then start it in a new tmux window.
 - **Terminal jump**: `Enter` focuses the terminal running the selected session (cmux, tmux, iTerm2).
+- **Windows monitor** (optional): a small Windows app that shows the same sessions as cards over SSH and colors a card when a session needs you (see [Windows monitor](#windows-monitor)).
 - 12 themes (including colorblind-friendly ones), a JSON snapshot for scripts, and a small library API.
 
 Everything is read from local files and process metadata. No API keys, no authentication.
@@ -76,6 +77,7 @@ agents-dashboard                    # Launch the TUI
 agents-dashboard --demo             # Launch with built-in sample data
 agents-dashboard --once             # Print a snapshot with session summaries and exit
 agents-dashboard --json             # Print one JSON snapshot and exit (for scripts/tools)
+agents-dashboard --json-stream      # Print one compact JSON snapshot per line every 2 s until stdout closes
 agents-dashboard --setup            # Install the Claude rate limit hook (see Quick start)
 agents-dashboard --setup-reply      # Install Claude permission Reply hooks; preserve StatusLine
 agents-dashboard --theme light      # Launch with a specific theme
@@ -98,7 +100,7 @@ The top-level tabs are **Agents Dashboard**, **Session Archive**, and **New Sess
 
 ### Agents Dashboard
 
-The sessions table shows one row per session: **AI**, **Status**, **Session Name**, **Model**, **Context**, and **Tokens**. `Working` covers thinking and running tools, `Reply` means the session is waiting for your answer or a permission decision, and `Wait` means it is idle. High quota usage does not change a session's status; usage is shown in the quota panel.
+The sessions table shows one row per session: **AI**, **Status**, **Session Name** (with an `N agents` badge while subagents are running, or `1 agent` for one; a subagent counts as running until the parent transcript records its completion, even if it is quiet for a long command), **Model**, **Context**, and **Tokens**. `Working` covers thinking and running tools, `Reply` means the session is waiting for your answer or a permission decision, and `Wait` means it is idle. High quota usage does not change a session's status; usage is shown in the quota panel. Ephemeral `claude --no-session-persistence` workers are not listed as sessions, while ordinary user-launched `claude --print` sessions are.
 
 Under the selected session, the detail area shows a read-only chat history in transcript order. The collectors retain the latest 12 messages and at most 80 items per session; the title says `latest N items only` once older ones were dropped. The view wraps to the terminal width, has a scrollbar, and follows the newest item while it is at the bottom. `PgUp` scrolls up and keeps its place as new items arrive; `PgDn` or `End` returns to the bottom. `d` hides or shows the tool calls and results. The timeline (`l`) and file audit (`f`) views replace the chat area while active.
 
@@ -203,6 +205,12 @@ tmux new -s work
 # → Enter on a session in agents-dashboard jumps to its pane
 ```
 
+## Windows monitor
+
+`monitor/` contains `agents-monitor`, a separate Windows app for watching a remote `agents-dashboard` from your desktop. It runs `agents-dashboard --json-stream` on the server over one SSH connection (no open ports, no tokens), shows each session as a card with its status, model, context, and running subagents, and turns a card red while a session waits for your reply or yellow after it finishes work. Clicking a card switches your tmux to that session's window through the `jump <pid>` command of `--json-stream`. A tray icon keeps it available when the window is closed.
+
+It is not part of the root build; see [monitor/README.md](monitor/README.md) to build, configure, and start it.
+
 ## Themes
 
 12 built-in themes: `btop` (default), `dracula`, `catppuccin`, `tokyo-night`, `gruvbox`, `nord`, `light`, `white`, and the colorblind-friendly `high-contrast`, `protanopia`, `deuteranopia`, and `tritanopia`. Press `t` to cycle at runtime; that choice is saved to `~/.config/agents-dashboard/config.toml`. `--theme <name>` overrides the theme for one run without saving it.
@@ -251,8 +259,13 @@ When `language` is unset, any `LANG` starting with `zh` selects Simplified Chine
 The library crate is named `abtop`, so local tools can reuse the data-collection layer in-process and serialize the same state the TUI renders.
 
 ```bash
-agents-dashboard --json    # one-shot JSON snapshot for scripts
+agents-dashboard --json                          # one-shot JSON snapshot for scripts
+agents-dashboard --json-stream [--interval <ms>] # one compact snapshot per line (default 2000 ms, minimum 500)
 ```
+
+`--json-stream` keeps refreshing the same snapshot and writes each one as a single line, so a remote viewer can read it over one SSH session (`ssh <host> agents-dashboard --json-stream`). It exits when its output is closed, for example when the SSH client disconnects.
+
+While the stream runs, the viewer can write `jump <pid>` (one ASCII line, decimal pid) to its stdin to select the tmux window and pane that host that session. Only pids listed in the stream are accepted, nothing is written back to stdout, and unknown or malformed lines are ignored. Closing stdin does not stop the stream.
 
 For long-running consumers, build an `App`, refresh it with `App::tick_no_summaries()` (which never spawns `claude --print`), and call `App::to_snapshot(interval_ms)` to get a JSON-serializable `Snapshot`:
 
