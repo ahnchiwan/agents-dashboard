@@ -637,7 +637,12 @@ impl ClaudeCollector {
             // unanswered. Catches fast tools (`Bash rm ...`) that finish
             // between CPU samples, so has_active_descendant alone misses them.
             let pending_tool = !cached.current_task.is_empty();
-            let model_generating = cached.last_user_ts_ms > 0;
+            let model_generating = cached.last_user_ts_ms > 0
+                && !reported_idle_since(
+                    sf.status.as_deref(),
+                    sf.status_updated_at,
+                    cached.last_user_ts_ms,
+                );
             if waiting_for_permission || waiting_for_question {
                 SessionStatus::AwaitingInput
             } else if has_active_descendant || pending_tool || has_working_subagent {
@@ -2148,6 +2153,19 @@ fn parse_transcript_with_state(
     result
 }
 
+/// True when Claude Code's session file reports `idle` at or after
+/// `last_user_ts_ms`: that prompt was already handled even if no assistant
+/// line followed it (e.g. a `<task-notification>` delivered after the turn
+/// ended). Only used to rule out Thinking; tool and permission signals are
+/// checked separately.
+fn reported_idle_since(
+    status: Option<&str>,
+    updated_at_ms: Option<u64>,
+    last_user_ts_ms: u64,
+) -> bool {
+    status == Some("idle") && updated_at_ms.is_some_and(|t| t >= last_user_ts_ms)
+}
+
 /// Extract a short summary from the first user message content.
 /// Handles both string content and array-of-blocks content.
 /// Encode a cwd path to match Claude Code's project directory naming.
@@ -2156,7 +2174,10 @@ fn parse_transcript_with_state(
 /// real human prompt that the model still owes a reply for. Three forms:
 ///
 /// 1. `isMeta: true` — Claude Code's explicit marker for non-prompt
-///    entries (e.g. the `<local-command-caveat>` line).
+///    entries (e.g. the `<local-command-caveat>` line), or
+///    `isCompactSummary: true` — the summary Claude Code writes after
+///    compacting the context. `/compact` ends with this line plus its
+///    local-command lines and no assistant reply.
 /// 2. `content` is an array and every block is `tool_result` — the
 ///    user-role wrapper Claude Code uses to feed tool output back to
 ///    the model. A mixed block message is treated as a real prompt so
@@ -2168,11 +2189,8 @@ fn parse_transcript_with_state(
 ///    invoke the model, so treating them as a prompt would leave
 ///    `last_user_ts_ms` stuck and pin the session in Thinking forever.
 fn is_synthetic_user_msg(entry: &Value) -> bool {
-    if entry
-        .get("isMeta")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false)
-    {
+    let flag = |key: &str| entry.get(key).and_then(|v| v.as_bool()).unwrap_or(false);
+    if flag("isMeta") || flag("isCompactSummary") {
         return true;
     }
     let Some(message) = entry.get("message") else {
@@ -2851,6 +2869,61 @@ mod tests {
             "/plugin local-command lines must not reopen the thinking window",
         );
         // Title must come from the real prompt, not the synthetic lines.
+        assert_eq!(result.initial_prompt, "hi");
+    }
+
+    #[test]
+    fn reported_idle_only_after_the_last_prompt() {
+        assert!(reported_idle_since(Some("idle"), Some(2_000), 1_000));
+        assert!(reported_idle_since(Some("idle"), Some(1_000), 1_000));
+        // A prompt sent after the idle mark is still being answered.
+        assert!(!reported_idle_since(Some("idle"), Some(1_000), 2_000));
+        assert!(!reported_idle_since(Some("busy"), Some(2_000), 1_000));
+        // Older Claude Code versions do not write the fields.
+        assert!(!reported_idle_since(None, None, 1_000));
+        assert!(!reported_idle_since(Some("idle"), None, 1_000));
+    }
+
+    #[test]
+    fn session_file_reads_status_fields() {
+        let sf: SessionFile = serde_json::from_str(
+            r#"{"pid":1,"sessionId":"s","cwd":"/","startedAt":5,"status":"idle","statusUpdatedAt":1796974926879}"#,
+        )
+        .unwrap();
+        assert_eq!(sf.status.as_deref(), Some("idle"));
+        assert_eq!(sf.status_updated_at, Some(1_796_974_926_879));
+        let old: SessionFile =
+            serde_json::from_str(r#"{"pid":1,"sessionId":"s","cwd":"/","startedAt":5}"#).unwrap();
+        assert_eq!(old.status, None);
+        assert_eq!(old.status_updated_at, None);
+    }
+
+    #[test]
+    fn test_parse_transcript_compact_does_not_open_thinking_window() {
+        // Regression: `/compact` writes the compact summary as a user-role
+        // line (isCompactSummary) followed by the local-command lines and no
+        // assistant reply. The summary line pinned the session in Thinking.
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        write_lines(
+            &mut file,
+            &[
+                r#"{"type":"user","timestamp":"2026-03-28T15:00:00Z","message":{"role":"user","content":"hi"}}"#,
+                r#"{"type":"assistant","timestamp":"2026-03-28T15:00:01Z","message":{"model":"claude-sonnet-4-6","usage":{"input_tokens":1,"output_tokens":1,"cache_read_input_tokens":0,"cache_creation_input_tokens":0},"content":[{"type":"text","text":"hello"}]}}"#,
+                r#"{"type":"system","subtype":"compact_boundary","timestamp":"2026-03-28T15:02:00Z","content":"Conversation compacted","compactMetadata":{"trigger":"manual"}}"#,
+                r#"{"type":"user","timestamp":"2026-03-28T15:02:00Z","isCompactSummary":true,"isVisibleInTranscriptOnly":true,"message":{"role":"user","content":"This session is being continued from a previous conversation that ran out of context."}}"#,
+                r#"{"type":"user","timestamp":"2026-03-28T15:01:00Z","isMeta":true,"message":{"role":"user","content":"<local-command-caveat>Caveat: ...</local-command-caveat>"}}"#,
+                r#"{"type":"user","timestamp":"2026-03-28T15:01:00Z","message":{"role":"user","content":"<command-name>/compact</command-name>\n<command-message>compact</command-message>"}}"#,
+                r#"{"type":"user","timestamp":"2026-03-28T15:02:01Z","message":{"role":"user","content":"<local-command-stdout>Compacted</local-command-stdout>"}}"#,
+            ],
+        );
+
+        let result = parse_transcript(file.path(), 0);
+
+        assert!(result.saw_turn);
+        assert_eq!(
+            result.last_user_ts_ms, 0,
+            "the compact summary must not reopen the thinking window",
+        );
         assert_eq!(result.initial_prompt, "hi");
     }
 
