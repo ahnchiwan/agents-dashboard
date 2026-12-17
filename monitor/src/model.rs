@@ -59,6 +59,12 @@ pub struct RateLimit {
     pub updated_at: Option<u64>,
 }
 
+impl SubAgent {
+    pub fn is_running(&self) -> bool {
+        self.status == "working" || self.status == "in_progress"
+    }
+}
+
 /// Status groups shared with the dashboard TUI, in list order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Group {
@@ -107,7 +113,6 @@ impl Session {
     }
 
     /// Stable identity across snapshots.
-    #[allow(dead_code)] // used by the notifier in a later phase
     pub fn key(&self) -> String {
         if self.session_id.is_empty() {
             format!("pid:{}", self.pid)
@@ -116,12 +121,8 @@ impl Session {
         }
     }
 
-    #[allow(dead_code)] // used by the window in a later phase
     pub fn running_subagents(&self) -> usize {
-        self.subagents
-            .iter()
-            .filter(|a| a.status == "working" || a.status == "in_progress")
-            .count()
+        self.subagents.iter().filter(|a| a.is_running()).count()
     }
 }
 

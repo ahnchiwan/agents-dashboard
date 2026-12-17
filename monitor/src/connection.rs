@@ -43,7 +43,6 @@ pub struct Shared {
     pub counter: u64,
     /// Number of non-empty stdout lines that were not valid snapshots.
     pub unparseable: u64,
-    pub last_snapshot: Option<Instant>,
 }
 
 pub fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -86,7 +85,6 @@ pub fn start(argv: Vec<String>, on_update: impl Fn() + Send + Sync + 'static) ->
         snapshot: None,
         counter: 0,
         unparseable: 0,
-        last_snapshot: None,
     }));
     let handle = Handle {
         shared: Arc::clone(&shared),
@@ -242,7 +240,6 @@ impl Worker {
                         shared.state = ConnState::Connected;
                         shared.snapshot = Some(Arc::new(snapshot));
                         shared.counter += 1;
-                        shared.last_snapshot = Some(Instant::now());
                     }
                     (self.notify)();
                 }
@@ -327,7 +324,6 @@ mod tests {
         assert_eq!(shared.counter, 2);
         assert_eq!(shared.unparseable, 1);
         assert_eq!(shared.snapshot.as_ref().unwrap().sessions[0].pid, 2);
-        assert!(shared.last_snapshot.is_some());
         match &shared.state {
             ConnState::Retrying { reason, retry_in } => {
                 assert!(reason.contains('3'), "reason: {reason}");
