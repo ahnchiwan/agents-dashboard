@@ -852,12 +852,17 @@ impl ClaudeCollector {
             let status = subagent_status(agent_id, idle_secs, evidence).to_string();
 
             // Use description as name, shorten if needed
-            let name = truncate(&description, 30);
+            let name = truncate(&description, 60);
+            let last_activity_ms = last_activity
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+                .unwrap_or(0);
 
             subagents.push(SubAgent {
                 name,
                 status,
                 tokens,
+                last_activity_ms,
             });
         }
 

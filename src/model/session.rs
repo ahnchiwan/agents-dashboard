@@ -103,6 +103,8 @@ pub struct SubAgent {
     pub name: String,
     pub status: String,
     pub tokens: u64,
+    /// Last write to the subagent transcript (ms since epoch, 0 if unknown).
+    pub last_activity_ms: u64,
 }
 
 /// A single tool invocation from a session transcript.

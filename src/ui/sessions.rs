@@ -1416,6 +1416,7 @@ mod tests {
             name: name.into(),
             status: status.into(),
             tokens: 0,
+            last_activity_ms: 0,
         };
         let mut app = App::new_with_config(Theme::default(), &[], PanelVisibility::default());
         let mut busy = test_session("busy", "project");
@@ -1886,6 +1887,7 @@ mod tests {
             name: "explore-data".into(),
             status: "working".into(),
             tokens: 12_000,
+            last_activity_ms: 0,
         }];
         app.sessions.push(session);
 
