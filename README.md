@@ -16,6 +16,7 @@ This project is a fork of [graykode/abtop](https://github.com/graykode/abtop) (M
 - **Session Archive**: browse past Claude and Codex sessions and resume one in a new tmux window.
 - **New Session**: choose an agent, a model, and a path, then start it in a new tmux window.
 - **Terminal jump**: `Enter` focuses the terminal running the selected session (cmux, tmux, iTerm2).
+- **Windows monitor** (optional): a small Windows app that shows the same sessions as cards over SSH and colors a card when a session needs you (see [Windows monitor](#windows-monitor)).
 - 12 themes (including colorblind-friendly ones), a JSON snapshot for scripts, and a small library API.
 
 Everything is read from local files and process metadata. No API keys, no authentication.
@@ -203,6 +204,12 @@ tmux new -s work
 # pane 2: claude (project B)
 # → Enter on a session in agents-dashboard jumps to its pane
 ```
+
+## Windows monitor
+
+`monitor/` contains `agents-monitor`, a separate Windows app for watching a remote `agents-dashboard` from your desktop. It runs `agents-dashboard --json-stream` on the server over one SSH connection (no open ports, no tokens), shows each session as a card with its status, model, context, and running subagents, and turns a card red while a session waits for your reply or yellow after it finishes work. Clicking a card switches your tmux to that session's window through the `jump <pid>` command of `--json-stream`. A tray icon keeps it available when the window is closed.
+
+It is not part of the root build; see [monitor/README.md](monitor/README.md) to build, configure, and start it.
 
 ## Themes
 

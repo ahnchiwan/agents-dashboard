@@ -3,7 +3,7 @@ name = "agents-monitor"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.95"
-description = "Windows tray monitor and notifier for agents-dashboard sessions over SSH"
+description = "Windows tray monitor for agents-dashboard sessions over SSH"
 license = "MIT"
 publish = false
 
@@ -12,8 +12,10 @@ publish = false
 
 [dependencies]
 eframe = { version = "0.38", features = ["persistence"] }
-egui_commonmark = { version = "0.27", default-features = false }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 toml = "1.2.3"
+
+[target."cfg(windows)".dependencies]
+tray-icon = { version = "0.28", default-features = false }

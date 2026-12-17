@@ -1,16 +1,18 @@
-//! The monitor window: top bar with connection and quota lines, a session
-//! list on the left and the selected session's detail on the right.
+//! The monitor window: top bar with connection and quota lines, and a session card grid.
 
-mod detail;
 mod fonts;
 mod format;
 mod list;
 mod theme;
 mod visuals;
 
-use crate::{config, connection, model};
+use crate::{
+    command::Command,
+    config, connection, model,
+    transitions::{Finished, Observed, Summary, Tracker},
+    tray::Tray,
+};
 use eframe::egui::{self, text::LayoutJob, text::TextFormat, RichText, TextStyle};
-use egui_commonmark::CommonMarkCache;
 use serde::{Deserialize, Serialize};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use theme::Palette;
@@ -31,12 +33,14 @@ pub struct MonitorApp {
     /// Why there is no connection (bad or missing settings).
     config_error: Option<String>,
     conn: Option<connection::Handle>,
-    /// `Session::key` of the selected session.
-    selected: Option<String>,
-    markdown: CommonMarkCache,
+    /// Sessions that finished and were not clicked yet.
+    finished: Finished,
     settings: Settings,
     /// The saved always-on-top flag still has to be sent to the window.
     level_pending: bool,
+    command_rx: std::sync::mpsc::Receiver<Command>,
+    tray: Option<Tray>,
+    quit_requested: bool,
 }
 
 impl MonitorApp {
@@ -49,31 +53,105 @@ impl MonitorApp {
         fonts::install(&ctx);
         visuals::install(&ctx);
         visuals::apply(&ctx, settings.theme);
+        let (command_tx, command_rx) = std::sync::mpsc::channel();
+        let tray = Tray::new(command_tx, ctx.clone(), settings.always_on_top);
+        let mut finished = Finished::default();
         let (config_error, conn) = match config::load() {
-            Ok(cfg) => (
-                None,
-                Some(connection::start(cfg.command(), move || {
-                    ctx.request_repaint()
-                })),
-            ),
+            Ok(cfg) => {
+                let update_ctx = ctx.clone();
+                let mut tracker = Tracker::new();
+                finished = tracker.finished();
+                (
+                    None,
+                    Some(connection::start(
+                        cfg.command(),
+                        move || update_ctx.request_repaint(),
+                        move |event| match event {
+                            connection::Event::Snapshot(snapshot) => {
+                                let sessions: Vec<_> =
+                                    snapshot.sessions.iter().map(Observed::of).collect();
+                                tracker.observe(&sessions);
+                            }
+                            connection::Event::Disconnected => tracker.reset(),
+                        },
+                    )),
+                )
+            }
             Err(e) => (Some(e), None),
         };
         Self {
             config_error,
             conn,
-            selected: None,
-            markdown: CommonMarkCache::default(),
+            finished,
             level_pending: settings.always_on_top,
             settings,
+            command_rx,
+            tray,
+            quit_requested: false,
         }
     }
 }
 
-impl eframe::App for MonitorApp {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        if std::mem::take(&mut self.level_pending) {
-            window_level(ui.ctx(), true);
+impl MonitorApp {
+    /// Recolor the tray icon and refresh its tooltip from the latest snapshot.
+    fn update_tray(&mut self) {
+        let Some(tray) = &mut self.tray else { return };
+        let (connected, snapshot) = match &self.conn {
+            Some(conn) => {
+                let shared = conn.shared();
+                let shared = connection::lock(&shared);
+                (
+                    shared.state == connection::ConnState::Connected,
+                    shared.snapshot.clone(),
+                )
+            }
+            None => (false, None),
+        };
+        let sessions = snapshot.as_deref().map_or(&[][..], |s| &s.sessions[..]);
+        let mut summary = Summary {
+            total: sessions.len(),
+            ..Summary::default()
+        };
+        for session in sessions {
+            match session.group() {
+                model::Group::Reply => summary.reply += 1,
+                model::Group::Working => summary.working += 1,
+                model::Group::Wait => summary.wait += 1,
+                model::Group::Unknown | model::Group::Done => {}
+            }
         }
+        tray.update(summary, connected, self.settings.always_on_top);
+    }
+}
+
+impl eframe::App for MonitorApp {
+    /// Runs before every `ui` call and also while the window is hidden, so
+    /// tray commands, the close-to-tray rule and the tray icon keep working.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        while let Ok(command) = self.command_rx.try_recv() {
+            match command {
+                Command::Open => show_window(ctx),
+                Command::ToggleAlwaysOnTop => {
+                    self.settings.always_on_top = !self.settings.always_on_top;
+                    window_level(ctx, self.settings.always_on_top);
+                }
+                Command::Quit => {
+                    self.quit_requested = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
+        }
+        if ctx.input(|input| input.viewport().close_requested()) && !self.quit_requested {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        }
+        if std::mem::take(&mut self.level_pending) {
+            window_level(ctx, true);
+        }
+        self.update_tray();
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let pal = Palette::new(ui);
         let (state, snapshot, unparseable) = match &self.conn {
             Some(conn) => {
@@ -93,12 +171,6 @@ impl eframe::App for MonitorApp {
         }
         let snapshot = snapshot.as_deref();
         let sessions = snapshot.map_or(&[][..], |s| &s.sessions[..]);
-        // Forget a selection whose session is gone.
-        if let Some(key) = &self.selected {
-            if !sessions.iter().any(|s| &s.key() == key) {
-                self.selected = None;
-            }
-        }
 
         egui::Panel::top("top")
             .frame(egui::Frame::side_top_panel(ui.style()).fill(pal.panel()))
@@ -135,35 +207,17 @@ impl eframe::App for MonitorApp {
                 ui.add_space(2.0);
             });
 
-        egui::Panel::left("sessions")
-            .resizable(true)
-            .default_size(320.0)
-            .min_size(200.0)
-            .frame(
-                egui::Frame::side_top_panel(ui.style())
-                    .fill(pal.panel())
-                    .inner_margin(8.0),
-            )
-            .show(ui, |ui| {
-                egui::ScrollArea::vertical()
-                    .auto_shrink(false)
-                    .show(ui, |ui| {
-                        list::show(ui, pal, &model::ordered(sessions), &mut self.selected);
-                    });
-            });
-
+        let mut clicked = None;
         egui::CentralPanel::default().show(ui, |ui| {
-            let session = self
-                .selected
-                .as_ref()
-                .and_then(|key| sessions.iter().find(|s| &s.key() == key));
-            match session {
-                Some(s) => detail::show(ui, pal, s, &mut self.markdown),
-                None => {
-                    ui.label(RichText::new("Select a session").color(pal.muted));
-                }
-            }
+            egui::ScrollArea::vertical()
+                .auto_shrink(false)
+                .show(ui, |ui| {
+                    clicked = list::show(ui, pal, &model::ordered(sessions), &self.finished);
+                });
         });
+        if let (Some(pid), Some(conn)) = (clicked, &self.conn) {
+            conn.send_line(&jump_command(pid));
+        }
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
@@ -175,6 +229,16 @@ impl eframe::App for MonitorApp {
             conn.stop();
         }
     }
+}
+
+/// The line that asks the server to switch tmux to a session's window.
+fn jump_command(pid: u32) -> String {
+    format!("jump {pid}")
+}
+
+fn show_window(ctx: &egui::Context) {
+    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
 }
 
 fn window_level(ctx: &egui::Context, always_on_top: bool) {
@@ -195,15 +259,30 @@ fn quota_block(ui: &mut egui::Ui, pal: Palette, snapshot: Option<&model::Snapsho
     for (label, source) in [("CLAUDE", "claude"), ("CODEX ", "codex")] {
         let limit = snapshot.and_then(|s| s.rate_limits.iter().find(|l| l.source == source));
         let mut job = LayoutJob::default();
-        let mut push = |text: &str, color| {
-            let format = TextFormat::simple(font.clone(), color);
-            job.append(text, 0.0, format);
+        let bold_font = egui::FontId::new(font.size, fonts::bold());
+        let mut push = |text: &str, color, bold: bool| {
+            let font = if bold {
+                bold_font.clone()
+            } else {
+                font.clone()
+            };
+            job.append(text, 0.0, TextFormat::simple(font, color));
         };
-        push(label, pal.quota_label(source == "claude"));
-        push(" ", pal.text);
+        push(label, pal.quota_label(source == "claude"), false);
+        push(" ", pal.text, false);
         for (text, tone) in format::quota_segments(limit, now, &chrono::Local) {
-            push(&text, pal.tone(tone));
+            push(&text, pal.tone(tone), tone == format::Tone::Low);
         }
         ui.label(job);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::jump_command;
+
+    #[test]
+    fn jump_command_is_the_pid_in_decimal() {
+        assert_eq!(jump_command(4242), "jump 4242");
     }
 }

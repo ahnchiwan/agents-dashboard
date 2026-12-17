@@ -53,6 +53,21 @@ impl Palette {
         self.pick(0xF6F2EE, 0x212e3f)
     }
 
+    /// Card background while the session needs a reply.
+    pub fn reply_bg(self) -> Color32 {
+        self.pick(0xfbe9ea, 0x3a2530)
+    }
+
+    /// Card background while the session is working.
+    pub fn working_bg(self) -> Color32 {
+        self.pick(0xe3f3e6, 0x23362e)
+    }
+
+    /// Card background of a finished session that was not acknowledged yet.
+    pub fn finished_bg(self) -> Color32 {
+        self.pick(0xfbf0cf, 0x3b3522)
+    }
+
     pub fn line(self) -> Color32 {
         self.pick(0xd8cec4, 0x29394f)
     }
@@ -64,10 +79,6 @@ impl Palette {
 
     pub fn sel_border(self) -> Color32 {
         self.pick(0x824d5b, 0x719cd6)
-    }
-
-    pub fn sel_muted(self) -> Color32 {
-        self.pick(0x643f61, 0xaeafb0)
     }
 
     pub fn tab_border(self) -> Color32 {
@@ -102,6 +113,7 @@ impl Palette {
     pub fn tone(self, tone: Tone) -> Color32 {
         match tone {
             Tone::Plain => self.text,
+            Tone::Good => self.status(Group::Working),
             Tone::Ok => self.pick(0xac5402, 0xdbc074),
             Tone::Low => self.err(),
             Tone::Muted => self.muted,

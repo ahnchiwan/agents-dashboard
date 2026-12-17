@@ -2,12 +2,14 @@
 //! connection text. Free of egui so they can be unit-tested.
 
 use crate::connection::ConnState;
-use crate::model::RateLimit;
+use crate::model::{RateLimit, SubAgent};
 use chrono::{DateTime, TimeZone};
 use std::fmt::Display;
 
 /// At or below this remaining percentage a quota value is shown as low.
 const LOW_PCT: u32 = 20;
+/// Above this remaining percentage a quota value is shown as plentiful.
+const GOOD_PCT: u32 = 50;
 
 /// Remaining percent (`100 - used`, clamped and rounded). `None` when the
 /// value is missing or its window already reset, so the number is stale.
@@ -34,7 +36,11 @@ where
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tone {
     Plain,
+    /// More than 50% left.
+    Good,
+    /// 21% to 50% left.
     Ok,
+    /// 20% or less left.
     Low,
     Muted,
 }
@@ -42,6 +48,7 @@ pub enum Tone {
 fn value(pct: Option<u32>) -> (String, Tone) {
     match pct {
         Some(p) if p <= LOW_PCT => (format!("{p:>2}%"), Tone::Low),
+        Some(p) if p > GOOD_PCT => (format!("{p:>2}%"), Tone::Good),
         Some(p) => (format!("{p:>2}%"), Tone::Ok),
         None => ("---".to_string(), Tone::Muted),
     }
@@ -129,6 +136,27 @@ pub fn context_level(percent: f64) -> Level {
     }
 }
 
+/// One `└ name` line per running subagent, at most `max`, then a
+/// `└ … and N more` line for the rest. Done subagents are not listed.
+pub fn running_agent_lines(agents: &[SubAgent], max: usize) -> Vec<String> {
+    let running: Vec<&SubAgent> = agents.iter().filter(|a| a.is_running()).collect();
+    let mut lines: Vec<String> = running
+        .iter()
+        .take(max)
+        .map(|a| {
+            let name = a.name.split_whitespace().collect::<Vec<_>>().join(" ");
+            format!("  \u{2514} {name}")
+        })
+        .collect();
+    if running.len() > max {
+        lines.push(format!(
+            "  \u{2514} \u{2026} and {} more",
+            running.len() - max
+        ));
+    }
+    lines
+}
+
 /// The connection line of the top bar.
 pub fn connection_text(state: &ConnState, sessions: usize) -> String {
     match state {
@@ -138,12 +166,6 @@ pub fn connection_text(state: &ConnState, sessions: usize) -> String {
             format!("Retrying in {}s: {reason}", retry_in.as_secs_f64().ceil())
         }
     }
-}
-
-/// Only plain web links may be opened from chat messages.
-pub fn is_web_url(url: &str) -> bool {
-    let lower = url.trim_start().to_ascii_lowercase();
-    lower.starts_with("http://") || lower.starts_with("https://")
 }
 
 #[cfg(test)]
@@ -209,12 +231,25 @@ mod tests {
         let segments = quota_segments(Some(&limit), NOW, &Utc);
         assert_eq!(segments[1], (" 5%".to_string(), Tone::Low));
         assert_eq!(segments[3], (" 0%".to_string(), Tone::Low));
-        let ok = model::RateLimit {
-            five_hour_pct: Some(70.0),
-            five_hour_resets_at: Some(NOW + 60),
-            ..Default::default()
+    }
+
+    #[test]
+    fn quota_values_are_toned_by_remaining_percent() {
+        let tone_for = |used: f64| {
+            let limit = model::RateLimit {
+                five_hour_pct: Some(used),
+                five_hour_resets_at: Some(NOW + 60),
+                ..Default::default()
+            };
+            quota_segments(Some(&limit), NOW, &Utc)[1].1
         };
-        assert_eq!(quota_segments(Some(&ok), NOW, &Utc)[1].1, Tone::Ok);
+        // Remaining 100, 51 -> good; 50, 21 -> ok; 20, 0 -> low.
+        assert_eq!(tone_for(0.0), Tone::Good);
+        assert_eq!(tone_for(49.0), Tone::Good);
+        assert_eq!(tone_for(50.0), Tone::Ok);
+        assert_eq!(tone_for(79.0), Tone::Ok);
+        assert_eq!(tone_for(80.0), Tone::Low);
+        assert_eq!(tone_for(100.0), Tone::Low);
     }
 
     #[test]
@@ -285,12 +320,18 @@ mod tests {
     }
 
     #[test]
-    fn only_http_and_https_links_are_web_urls() {
-        assert!(is_web_url("https://example.com/a"));
-        assert!(is_web_url("HTTP://example.com"));
-        assert!(!is_web_url("file:///etc/passwd"));
-        assert!(!is_web_url("javascript:alert(1)"));
-        assert!(!is_web_url("ftp://example.com"));
-        assert!(!is_web_url("#heading"));
+    fn lists_running_subagents_with_a_cap() {
+        let agent = |name: &str, status: &str| model::SubAgent {
+            name: name.to_string(),
+            status: status.to_string(),
+            tokens: 0,
+        };
+        let mut agents = vec![agent("done one", "done")];
+        agents.extend((1..=7).map(|i| agent(&format!("worker {i}"), "working")));
+        let lines = running_agent_lines(&agents, 5);
+        assert_eq!(lines.len(), 6);
+        assert_eq!(lines[0], "  \u{2514} worker 1");
+        assert_eq!(lines[5], "  \u{2514} \u{2026} and 2 more");
+        assert!(running_agent_lines(&agents[..1], 5).is_empty());
     }
 }

@@ -3,8 +3,8 @@
 //! the stream ends.
 
 use crate::model::{self, Snapshot};
-use std::io::{BufRead, BufReader};
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::io::{BufRead, BufReader, Write};
+use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
@@ -50,12 +50,24 @@ pub fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 type ChildSlot = Arc<Mutex<Option<Child>>>;
+/// Stdin of the running child; empty between connections.
+type StdinSlot = Arc<Mutex<Option<ChildStdin>>>;
 type Notify = Arc<dyn Fn() + Send + Sync>;
+type Observer = Box<dyn FnMut(Event<'_>) + Send>;
+
+/// What the observer is told, on the worker thread, right after the shared
+/// state changed.
+pub enum Event<'a> {
+    Snapshot(&'a Snapshot),
+    /// The stream ended; the next snapshot belongs to a new connection.
+    Disconnected,
+}
 
 pub struct Handle {
     shared: Arc<Mutex<Shared>>,
     stop: Arc<AtomicBool>,
     child: ChildSlot,
+    stdin: StdinSlot,
 }
 
 impl Handle {
@@ -70,6 +82,19 @@ impl Handle {
             let _ = child.kill();
         }
     }
+
+    /// Write one line to the running child's stdin. Returns false when there
+    /// is no live child or the write failed.
+    pub fn send_line(&self, line: &str) -> bool {
+        let mut slot = lock(&self.stdin);
+        let Some(stdin) = slot.as_mut() else {
+            return false;
+        };
+        stdin
+            .write_all(format!("{line}\n").as_bytes())
+            .and_then(|()| stdin.flush())
+            .is_ok()
+    }
 }
 
 impl Drop for Handle {
@@ -79,7 +104,13 @@ impl Drop for Handle {
 }
 
 /// Start the background thread that runs `argv` and keeps it running.
-pub fn start(argv: Vec<String>, on_update: impl Fn() + Send + Sync + 'static) -> Handle {
+/// `on_update` wakes the UI; `observer` sees every snapshot and disconnect
+/// even while the window is hidden.
+pub fn start(
+    argv: Vec<String>,
+    on_update: impl Fn() + Send + Sync + 'static,
+    observer: impl FnMut(Event<'_>) + Send + 'static,
+) -> Handle {
     let shared = Arc::new(Mutex::new(Shared {
         state: ConnState::Connecting,
         snapshot: None,
@@ -90,13 +121,16 @@ pub fn start(argv: Vec<String>, on_update: impl Fn() + Send + Sync + 'static) ->
         shared: Arc::clone(&shared),
         stop: Arc::new(AtomicBool::new(false)),
         child: Arc::new(Mutex::new(None)),
+        stdin: Arc::new(Mutex::new(None)),
     };
     let worker = Worker {
         argv,
         shared,
         stop: Arc::clone(&handle.stop),
         child: Arc::clone(&handle.child),
+        stdin: Arc::clone(&handle.stdin),
         notify: Arc::new(on_update),
+        observer: Mutex::new(Box::new(observer)),
     };
     thread::spawn(move || worker.run());
     handle
@@ -107,7 +141,9 @@ struct Worker {
     shared: Arc<Mutex<Shared>>,
     stop: Arc<AtomicBool>,
     child: ChildSlot,
+    stdin: StdinSlot,
     notify: Notify,
+    observer: Mutex<Observer>,
 }
 
 impl Worker {
@@ -116,6 +152,7 @@ impl Worker {
         while !self.stopped() {
             self.set_state(ConnState::Connecting);
             let (got_snapshot, reason) = self.run_once();
+            self.observe(Event::Disconnected);
             if self.stopped() {
                 break;
             }
@@ -130,6 +167,11 @@ impl Worker {
             });
             self.sleep(delay, &reason);
         }
+    }
+
+    fn observe(&self, event: Event<'_>) {
+        let mut observer = lock(&self.observer);
+        (*observer)(event);
     }
 
     fn stopped(&self) -> bool {
@@ -160,7 +202,7 @@ impl Worker {
     fn spawn(&self) -> std::io::Result<Child> {
         let mut cmd = Command::new(&self.argv[0]);
         cmd.args(&self.argv[1..])
-            .stdin(Stdio::null())
+            .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         #[cfg(windows)]
@@ -178,6 +220,7 @@ impl Worker {
             Ok(child) => child,
             Err(e) => return (false, format!("cannot start {}: {e}", self.argv[0])),
         };
+        *lock(&self.stdin) = child.stdin.take();
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
         *lock(&self.child) = Some(child);
@@ -201,6 +244,8 @@ impl Worker {
         });
 
         let got_snapshot = stdout.is_some_and(|out| self.read_snapshots(out));
+        // Closing stdin also lets a child that waits for input finish.
+        *lock(&self.stdin) = None;
         let status = self.reap();
         if let Some(t) = err_thread {
             let _ = t.join();
@@ -235,12 +280,14 @@ impl Worker {
             match model::parse_line(line) {
                 Ok(snapshot) => {
                     got_snapshot = true;
+                    let snapshot = Arc::new(snapshot);
                     {
                         let mut shared = lock(&self.shared);
                         shared.state = ConnState::Connected;
-                        shared.snapshot = Some(Arc::new(snapshot));
+                        shared.snapshot = Some(Arc::clone(&snapshot));
                         shared.counter += 1;
                     }
+                    self.observe(Event::Snapshot(&snapshot));
                     (self.notify)();
                 }
                 Err(_) => lock(&self.shared).unparseable += 1,
@@ -317,7 +364,7 @@ mod tests {
             r#"echo '{"sessions":[{"pid":2,"status":"Done"}]}'; "#,
             "exit 3",
         );
-        let handle = start(sh(script), || {});
+        let handle = start(sh(script), || {}, |_| {});
         assert!(wait_for(&handle, is_retrying));
         let shared = handle.shared();
         let shared = lock(&shared);
@@ -338,6 +385,7 @@ mod tests {
         let handle = start(
             sh("echo 'Permission denied (publickey).' >&2; exit 255"),
             || {},
+            |_| {},
         );
         assert!(wait_for(&handle, is_retrying));
         let shared = handle.shared();
@@ -352,7 +400,7 @@ mod tests {
 
     #[test]
     fn missing_program_is_reported() {
-        let handle = start(vec!["agents-monitor-no-such-program".into()], || {});
+        let handle = start(vec!["agents-monitor-no-such-program".into()], || {}, |_| {});
         assert!(wait_for(&handle, is_retrying));
         let shared = handle.shared();
         let state = lock(&shared).state.clone();
@@ -360,6 +408,75 @@ mod tests {
             ConnState::Retrying { reason, .. } => assert!(reason.contains("cannot start")),
             other => panic!("unexpected state {other:?}"),
         }
+    }
+
+    /// A unique, not yet existing path for a test to append stdin lines to.
+    fn scratch_file(name: &str) -> std::path::PathBuf {
+        let path =
+            std::env::temp_dir().join(format!("agents-monitor-test-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        path
+    }
+
+    fn wait_for_file_lines(path: &std::path::Path, expected: &[&str]) -> bool {
+        let end = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < end {
+            let text = std::fs::read_to_string(path).unwrap_or_default();
+            if text.lines().eq(expected.iter().copied()) {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        false
+    }
+
+    const ONE_SNAPSHOT: &str = r#"echo '{"sessions":[]}'; "#;
+
+    #[test]
+    fn send_line_reaches_the_child_stdin() {
+        let file = scratch_file("reach");
+        let script = format!(
+            "{ONE_SNAPSHOT}while read l; do echo \"$l\" >> '{}'; done; sleep 30",
+            file.display()
+        );
+        let handle = start(sh(&script), || {}, |_| {});
+        assert!(wait_for(&handle, |s| s.counter == 1));
+        assert!(handle.send_line("jump 42"));
+        assert!(handle.send_line("jump 43"));
+        let ok = wait_for_file_lines(&file, &["jump 42", "jump 43"]);
+        handle.stop();
+        let _ = std::fs::remove_file(&file);
+        assert!(ok, "child did not receive both lines");
+    }
+
+    #[test]
+    fn send_line_fails_without_a_live_child() {
+        let handle = start(sh("exit 0"), || {}, |_| {});
+        assert!(wait_for(&handle, is_retrying));
+        assert!(!handle.send_line("jump 1"));
+
+        let missing = start(vec!["agents-monitor-no-such-program".into()], || {}, |_| {});
+        assert!(wait_for(&missing, is_retrying));
+        assert!(!missing.send_line("jump 1"));
+    }
+
+    #[test]
+    fn reconnect_gets_a_fresh_stdin() {
+        let file = scratch_file("fresh");
+        // Each connection takes exactly one line and exits.
+        let script = format!("{ONE_SNAPSHOT}read l; echo \"$l\" >> '{}'", file.display());
+        let handle = start(sh(&script), || {}, |_| {});
+        assert!(wait_for(&handle, |s| s.counter == 1));
+        assert!(handle.send_line("first"));
+        assert!(wait_for(&handle, is_retrying));
+        assert!(!handle.send_line("lost"));
+        // The next connection starts after the first backoff.
+        assert!(wait_for(&handle, |s| s.counter == 2));
+        assert!(handle.send_line("second"));
+        let ok = wait_for_file_lines(&file, &["first", "second"]);
+        handle.stop();
+        let _ = std::fs::remove_file(&file);
+        assert!(ok, "second connection did not get its own stdin");
     }
 
     fn process_exists(pid: u32) -> bool {
@@ -372,7 +489,7 @@ mod tests {
 
     #[test]
     fn stop_kills_the_child_quickly() {
-        let handle = start(sh("exec sleep 30"), || {});
+        let handle = start(sh("exec sleep 30"), || {}, |_| {});
         let end = Instant::now() + Duration::from_secs(5);
         let pid = loop {
             if let Some(child) = lock(&handle.child).as_ref() {

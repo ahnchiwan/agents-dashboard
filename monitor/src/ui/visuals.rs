@@ -2,7 +2,7 @@
 //! colors: WezTerm "my_dayfox" (light) and nightfox (dark).
 
 use super::theme::Palette;
-use eframe::egui::{self, Stroke, Theme, Visuals};
+use eframe::egui::{self, Stroke, TextStyle, Theme, Visuals};
 use serde::{Deserialize, Serialize};
 
 /// The chosen theme. Light is the default, like the web UI on a PC.
@@ -40,6 +40,19 @@ impl ThemeMode {
 
 /// Install the visuals of both themes.
 pub fn install(ctx: &egui::Context) {
+    ctx.all_styles_mut(|style| {
+        for (text_style, size) in [
+            (TextStyle::Small, 12.5),
+            (TextStyle::Body, 15.0),
+            (TextStyle::Button, 15.0),
+            (TextStyle::Monospace, 15.0),
+            (TextStyle::Heading, 19.0),
+        ] {
+            if let Some(font) = style.text_styles.get_mut(&text_style) {
+                font.size = size;
+            }
+        }
+    });
     ctx.set_visuals_of(Theme::Light, build(Palette::for_dark(false)));
     ctx.set_visuals_of(Theme::Dark, build(Palette::for_dark(true)));
 }
