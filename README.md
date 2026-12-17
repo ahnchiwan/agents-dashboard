@@ -258,6 +258,8 @@ agents-dashboard --json-stream [--interval <ms>] # one compact snapshot per line
 
 `--json-stream` keeps refreshing the same snapshot and writes each one as a single line, so a remote viewer can read it over one SSH session (`ssh <host> agents-dashboard --json-stream`). It exits when its output is closed, for example when the SSH client disconnects.
 
+While the stream runs, the viewer can write `jump <pid>` (one ASCII line, decimal pid) to its stdin to select the tmux window and pane that host that session. Only pids listed in the stream are accepted, nothing is written back to stdout, and unknown or malformed lines are ignored. Closing stdin does not stop the stream.
+
 For long-running consumers, build an `App`, refresh it with `App::tick_no_summaries()` (which never spawns `claude --print`), and call `App::to_snapshot(interval_ms)` to get a JSON-serializable `Snapshot`:
 
 ```rust,no_run

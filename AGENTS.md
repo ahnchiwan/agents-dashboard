@@ -364,6 +364,12 @@ Order (most specific first), mutually exclusive by controlling tty:
    window/app to the front. First call triggers a one-time macOS Automation
    permission prompt; until granted, `osascript` exits non-zero → `Failed`.
 
+`--json-stream` also accepts `jump <pid>` lines on stdin (parsed by `parse_stream_command` in `lib.rs`).
+The pid must be a session pid of the stream's own `App`; the stream loop then calls
+`jump::select_pane_for_pid` (`jump/tmux.rs`), which works without `$TMUX` and only runs
+`select-window` / `select-pane` (no `switch-client`). Nothing is written to stdout and
+failures are silent; stdin EOF does not stop the stream.
+
 Parsing/registry logic is unit-tested in `jump/mod.rs`; the thin `ps`/`osascript`/
 `tmux` I/O wrappers are verified manually.
 

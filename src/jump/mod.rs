@@ -79,6 +79,12 @@ pub fn run_jump(pid: u32) -> JumpOutcome {
     resolve(&jumpers(), pid)
 }
 
+/// Select the tmux window/pane that owns `pid` without needing `$TMUX`
+/// (used by the `--json-stream` stdin `jump <pid>` command).
+pub fn select_pane_for_pid(pid: u32) -> JumpAttempt {
+    tmux::select_pane_for_pid(pid)
+}
+
 // ---------------------------------------------------------------------------
 // Shared parsing helpers (pure — unit-tested below).
 // ---------------------------------------------------------------------------
