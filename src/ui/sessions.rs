@@ -182,11 +182,11 @@ pub(crate) fn draw_sessions_panel_active(
                     || sa.status.eq_ignore_ascii_case("in_progress")
             })
             .count();
-        // Running-subagent badge (` ↳N`); the name is truncated, never the badge.
-        let badge = if running_subagents > 0 {
-            format!(" ↳{running_subagents}")
-        } else {
-            String::new()
+        // Running-subagent badge (` N agents`); the name is truncated, never the badge.
+        let badge = match running_subagents {
+            0 => String::new(),
+            1 => " 1 agent".to_string(),
+            n => format!(" {n} agents"),
         };
         let name_budget =
             (session_name_w as usize).saturating_sub(UnicodeWidthStr::width(badge.as_str()));
@@ -1434,15 +1434,22 @@ mod tests {
 
         let text = render_panel(&app, 120, 20);
         let lines: Vec<_> = text.lines().collect();
-        assert!(lines[2].contains("Checkout payment ↳2"), "{text}");
-        assert!(!lines[3].contains('↳'), "{text}");
-        assert!(!lines[4].contains('↳'), "{text}");
+        assert!(lines[2].contains("Checkout payment 2 agents"), "{text}");
+        assert!(!lines[3].contains(" agent"), "{text}");
+        assert!(!lines[4].contains(" agent"), "{text}");
 
         // A long name is truncated; the badge stays visible.
         app.sessions[0].session_name = "A very long session name that cannot fit".into();
         let text = render_panel(&app, 120, 20);
         let row = text.lines().nth(2).unwrap();
-        assert!(row.contains("… ↳2"), "{text}");
+        assert!(row.contains("… 2 agents"), "{text}");
+
+        // A single running subagent uses the singular form.
+        app.sessions[0].subagents.truncate(1);
+        let text = render_panel(&app, 120, 20);
+        let row = text.lines().nth(2).unwrap();
+        assert!(row.contains("… 1 agent"), "{text}");
+        assert!(!row.contains("1 agents"), "{text}");
     }
 
     #[test]
