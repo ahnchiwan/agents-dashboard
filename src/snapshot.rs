@@ -96,6 +96,9 @@ pub struct SessionView {
     pub session_id: String,
     /// Project / workspace name (usually the basename of `cwd`).
     pub project_name: String,
+    /// User- or agent-assigned session name (e.g. from `/rename`); empty when
+    /// the session has no name.
+    pub session_name: String,
     /// Absolute working directory of the session.
     pub cwd: String,
     /// Home-abbreviated config root (e.g. "~/.claude", "~/.codex").
@@ -230,6 +233,7 @@ impl App {
                 pid: s.pid,
                 session_id: s.session_id.clone(),
                 project_name: s.project_name.clone(),
+                session_name: s.session_name.clone(),
                 cwd: s.cwd.clone(),
                 config_root: s.config_root.clone(),
                 status: s.status.clone(),
@@ -385,6 +389,16 @@ mod tests {
                 assert!(m.role == "user" || m.role == "assistant");
             }
         }
+    }
+
+    #[test]
+    fn snapshot_serializes_session_name() {
+        let mut app = demo_app();
+        app.sessions[0].session_name = "My renamed session".into();
+        app.sessions[1].session_name = String::new();
+        let value = serde_json::to_value(app.to_snapshot(2_000)).unwrap();
+        assert_eq!(value["sessions"][0]["session_name"], "My renamed session");
+        assert_eq!(value["sessions"][1]["session_name"], "");
     }
 
     #[test]
