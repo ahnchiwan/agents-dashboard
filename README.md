@@ -76,6 +76,7 @@ agents-dashboard                    # Launch the TUI
 agents-dashboard --demo             # Launch with built-in sample data
 agents-dashboard --once             # Print a snapshot with session summaries and exit
 agents-dashboard --json             # Print one JSON snapshot and exit (for scripts/tools)
+agents-dashboard --json-stream      # Print one compact JSON snapshot per line every 2 s until stdout closes
 agents-dashboard --setup            # Install the Claude rate limit hook (see Quick start)
 agents-dashboard --setup-reply      # Install Claude permission Reply hooks; preserve StatusLine
 agents-dashboard --theme light      # Launch with a specific theme
@@ -251,8 +252,11 @@ When `language` is unset, any `LANG` starting with `zh` selects Simplified Chine
 The library crate is named `abtop`, so local tools can reuse the data-collection layer in-process and serialize the same state the TUI renders.
 
 ```bash
-agents-dashboard --json    # one-shot JSON snapshot for scripts
+agents-dashboard --json                          # one-shot JSON snapshot for scripts
+agents-dashboard --json-stream [--interval <ms>] # one compact snapshot per line (default 2000 ms, minimum 500)
 ```
+
+`--json-stream` keeps refreshing the same snapshot and writes each one as a single line, so a remote viewer can read it over one SSH session (`ssh <host> agents-dashboard --json-stream`). It exits when its output is closed, for example when the SSH client disconnects.
 
 For long-running consumers, build an `App`, refresh it with `App::tick_no_summaries()` (which never spawns `claude --print`), and call `App::to_snapshot(interval_ms)` to get a JSON-serializable `Snapshot`:
 

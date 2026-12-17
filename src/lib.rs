@@ -154,6 +154,32 @@ pub fn run() -> io::Result<()> {
     let exit_on_jump = std::env::args().any(|a| a == "--exit-on-jump");
     let mouse_capture = should_enable_mouse_capture(std::env::args());
 
+    // --json-stream flag: print one compact JSON snapshot per line, forever.
+    // Meant for a remote viewer that keeps one SSH session open; it exits
+    // when stdout closes (the viewer disconnected).
+    if std::env::args().any(|a| a == "--json-stream") {
+        let args: Vec<String> = std::env::args().collect();
+        let interval_ms = stream_interval_ms(&args).unwrap_or_else(|msg| {
+            eprintln!("{msg}");
+            std::process::exit(2);
+        });
+        let mut app = build_app(initial_theme.unwrap_or_default(), &cfg);
+        if demo_mode {
+            demo::populate_demo(&mut app);
+        }
+        let mut out = stdout().lock();
+        let result = write_json_stream(&mut out, Duration::from_millis(interval_ms), || {
+            if !demo_mode {
+                app.tick_no_summaries();
+            }
+            app.to_snapshot(interval_ms)
+        });
+        return match result {
+            Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+            other => other,
+        };
+    }
+
     // --json flag: print a machine-readable JSON snapshot and exit.
     // Single tick, no summary subprocesses. Useful for scripting and as a
     // manual check of the web snapshot API; the web tool uses the library
@@ -573,6 +599,46 @@ To update, run this in your agents-dashboard checkout:
   git pull
   cargo install --path .";
 
+/// Default and smallest `--json-stream` interval, in milliseconds.
+const STREAM_DEFAULT_INTERVAL_MS: u64 = 2_000;
+const STREAM_MIN_INTERVAL_MS: u64 = 500;
+
+/// `--interval <ms>` for `--json-stream`.
+fn stream_interval_ms(args: &[String]) -> Result<u64, String> {
+    let Some(pos) = args.iter().position(|a| a == "--interval") else {
+        return Ok(STREAM_DEFAULT_INTERVAL_MS);
+    };
+    let value = args
+        .get(pos + 1)
+        .ok_or("--interval requires a value in milliseconds")?;
+    let ms: u64 = value
+        .parse()
+        .map_err(|_| format!("invalid --interval '{value}'"))?;
+    if ms < STREAM_MIN_INTERVAL_MS {
+        return Err(format!(
+            "--interval must be at least {STREAM_MIN_INTERVAL_MS} ms"
+        ));
+    }
+    Ok(ms)
+}
+
+/// Write `next()` as one compact JSON line, flush, wait `interval`, repeat.
+/// Returns only when writing fails, e.g. with `BrokenPipe` once the reader
+/// has gone away.
+fn write_json_stream<W, T, F>(out: &mut W, interval: Duration, mut next: F) -> io::Result<()>
+where
+    W: io::Write,
+    T: serde::Serialize,
+    F: FnMut() -> T,
+{
+    loop {
+        serde_json::to_writer(&mut *out, &next()).map_err(io::Error::from)?;
+        out.write_all(b"\n")?;
+        out.flush()?;
+        std::thread::sleep(interval);
+    }
+}
+
 fn run_update() -> io::Result<()> {
     eprintln!(
         "agents-dashboard {}\n\n{UPDATE_HELP}",
@@ -596,6 +662,69 @@ mod tests {
     use super::*;
     use crossterm::event::{KeyEvent, KeyModifiers};
     use ratatui::backend::TestBackend;
+
+    fn args(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn stream_interval_defaults_and_validates() {
+        assert_eq!(
+            stream_interval_ms(&args(&["abtop", "--json-stream"])),
+            Ok(STREAM_DEFAULT_INTERVAL_MS)
+        );
+        assert_eq!(
+            stream_interval_ms(&args(&["abtop", "--json-stream", "--interval", "750"])),
+            Ok(750)
+        );
+        assert!(stream_interval_ms(&args(&["abtop", "--interval"])).is_err());
+        assert!(stream_interval_ms(&args(&["abtop", "--interval", "fast"])).is_err());
+        assert!(stream_interval_ms(&args(&["abtop", "--interval", "100"])).is_err());
+    }
+
+    /// Accepts `lines` newline-terminated writes, then fails like a closed pipe.
+    struct ClosingPipe {
+        buf: Vec<u8>,
+        lines: usize,
+    }
+
+    impl io::Write for ClosingPipe {
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+            if self.buf.iter().filter(|&&b| b == b'\n').count() >= self.lines {
+                return Err(io::Error::from(io::ErrorKind::BrokenPipe));
+            }
+            self.buf.extend_from_slice(data);
+            Ok(data.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn json_stream_writes_one_snapshot_per_line_until_the_pipe_closes() {
+        let mut app = App::new_with_config(
+            theme::Theme::default(),
+            &[],
+            config::PanelVisibility::default(),
+        );
+        demo::populate_demo(&mut app);
+        let mut pipe = ClosingPipe {
+            buf: Vec::new(),
+            lines: 3,
+        };
+        let err =
+            write_json_stream(&mut pipe, Duration::ZERO, || app.to_snapshot(2_000)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+        let text = String::from_utf8(pipe.buf).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 3);
+        for line in lines {
+            let v: serde_json::Value = serde_json::from_str(line).unwrap();
+            assert!(v["sessions"].as_array().is_some_and(|s| !s.is_empty()));
+            assert!(v.get("generated_at_ms").is_some());
+        }
+    }
 
     #[test]
     fn mouse_capture_defaults_off_and_last_explicit_option_wins() {
