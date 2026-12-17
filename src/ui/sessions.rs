@@ -174,17 +174,37 @@ pub(crate) fn draw_sessions_panel_active(
             truncate_str(&status_icon_str, status_w as usize),
             Style::default().fg(status_color),
         )));
-        cells.push(Cell::from(Span::styled(
+        let running_subagents = session
+            .subagents
+            .iter()
+            .filter(|sa| {
+                sa.status.eq_ignore_ascii_case("working")
+                    || sa.status.eq_ignore_ascii_case("in_progress")
+            })
+            .count();
+        // Running-subagent badge (` ↳N`); the name is truncated, never the badge.
+        let badge = if running_subagents > 0 {
+            format!(" ↳{running_subagents}")
+        } else {
+            String::new()
+        };
+        let name_budget =
+            (session_name_w as usize).saturating_sub(UnicodeWidthStr::width(badge.as_str()));
+        let mut name_spans = vec![Span::styled(
             truncate_str(
                 if session.session_name.is_empty() {
                     "—"
                 } else {
                     &session.session_name
                 },
-                session_name_w as usize,
+                name_budget,
             ),
             Style::default().fg(theme.session_id),
-        )));
+        )];
+        if !badge.is_empty() {
+            name_spans.push(Span::styled(badge, Style::default().fg(theme.proc_misc)));
+        }
+        cells.push(Cell::from(Line::from(name_spans)));
         cells.push(Cell::from(Span::styled(
             truncate_str(&model_short, model_w as usize),
             Style::default().fg(if model_short == "-" {
@@ -1388,6 +1408,41 @@ mod tests {
         assert!(!header.contains("Project"));
         assert!(!header.contains("Summary"));
         assert!(text.contains("Conversation title"));
+    }
+
+    #[test]
+    fn session_table_shows_running_subagent_badge() {
+        let subagent = |name: &str, status: &str| SubAgent {
+            name: name.into(),
+            status: status.into(),
+            tokens: 0,
+        };
+        let mut app = App::new_with_config(Theme::default(), &[], PanelVisibility::default());
+        let mut busy = test_session("busy", "project");
+        busy.session_name = "Checkout payment".into();
+        busy.subagents = vec![
+            subagent("a", "working"),
+            subagent("b", "in_progress"),
+            subagent("c", "done"),
+        ];
+        let mut idle = test_session("idle", "project");
+        idle.session_name = "Data viz".into();
+        idle.subagents = vec![subagent("d", "done")];
+        let mut quiet = test_session("quiet", "project");
+        quiet.session_name = "No helpers".into();
+        app.sessions = vec![busy, idle, quiet];
+
+        let text = render_panel(&app, 120, 20);
+        let lines: Vec<_> = text.lines().collect();
+        assert!(lines[2].contains("Checkout payment ↳2"), "{text}");
+        assert!(!lines[3].contains('↳'), "{text}");
+        assert!(!lines[4].contains('↳'), "{text}");
+
+        // A long name is truncated; the badge stays visible.
+        app.sessions[0].session_name = "A very long session name that cannot fit".into();
+        let text = render_panel(&app, 120, 20);
+        let row = text.lines().nth(2).unwrap();
+        assert!(row.contains("… ↳2"), "{text}");
     }
 
     #[test]

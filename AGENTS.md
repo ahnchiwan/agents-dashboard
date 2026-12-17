@@ -104,6 +104,7 @@ Session file format:
 - ~170 bytes. Created on start, deleted on exit.
 - Verify PID alive with shared `ps` data containing a `claude` binary.
 - Skip sessions whose PID descends from abtop's own `claude --print` summary children without hiding user-spawned non-interactive sessions.
+- Skip ephemeral workers whose command line contains `--no-session-persistence` (proxy/SDK-host workers with no transcript; their subagents are counted from the parent session's transcript). They are excluded from PID discovery, `pids_per_cwd`, and session loading.
 
 ### 2. Claude Code transcript: `{config-root}/projects/{encoded-path}/{sessionId}.jsonl`
 Path encoding: `/Users/foo/bar` → `-Users-foo-bar`

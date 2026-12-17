@@ -250,7 +250,7 @@ impl ClaudeCollector {
     /// Collect PIDs of all live `claude` processes that are NOT descendants
     /// of abtop itself. Other users' non-interactive (`claude --print`)
     /// invocations are still surfaced — only abtop's own summary children
-    /// are filtered out.
+    /// and ephemeral `--no-session-persistence` workers are filtered out.
     fn find_claude_pids(process_info: &HashMap<u32, process::ProcInfo>, self_pid: u32) -> Vec<u32> {
         let mut pids = Vec::new();
         for (pid, info) in process_info {
@@ -258,6 +258,9 @@ impl ClaudeCollector {
                 continue;
             }
             if process::is_descendant_of(*pid, self_pid, process_info) {
+                continue;
+            }
+            if is_ephemeral_worker(&info.command) {
                 continue;
             }
             pids.push(*pid);
@@ -388,6 +391,13 @@ impl ClaudeCollector {
         // Only checked while the process is alive (ppid visible); dead
         // sessions are cleaned up when the session file disappears.
         if process::is_descendant_of(sf.pid, ctx.self_pid, process_info) {
+            return None;
+        }
+
+        // Ephemeral workers (`--no-session-persistence`) serve subagent
+        // requests of real sessions, which already count them from their
+        // own transcripts.
+        if proc_cmd.is_some_and(is_ephemeral_worker) {
             return None;
         }
 
@@ -1100,6 +1110,14 @@ fn discover_home_claude_config_dirs(home: &Path) -> Vec<PathBuf> {
     roots.into_iter().collect()
 }
 
+/// True for short-lived Claude workers launched with
+/// `--no-session-persistence` (proxies / SDK hosts serving subagent requests).
+/// They have no transcript of their own, so they are never listed as sessions.
+fn is_ephemeral_worker(cmd: &str) -> bool {
+    cmd.split_whitespace()
+        .any(|arg| arg == "--no-session-persistence")
+}
+
 /// Per-tick session-discovery state shared across all `load_session` calls
 /// in a single `collect_sessions` pass. Pre-parsed so each PID can reason
 /// about the sids claimed by its neighbors without re-reading every
@@ -1139,7 +1157,8 @@ fn build_discovery_context(
         // (crashed sessions) and abtop's own `claude --print` summary
         // children would otherwise inflate `pids_per_cwd` and silently
         // suppress the /clear sid override for the real session sharing
-        // that cwd.
+        // that cwd. Ephemeral `--no-session-persistence` workers are skipped
+        // for the same reason.
         let Some(info) = process_info.get(&sf.pid) else {
             continue;
         };
@@ -1147,6 +1166,9 @@ fn build_discovery_context(
             continue;
         }
         if process::is_descendant_of(sf.pid, self_pid, process_info) {
+            continue;
+        }
+        if is_ephemeral_worker(&info.command) {
             continue;
         }
         *pids_per_cwd.entry(sf.cwd.clone()).or_insert(0) += 1;
@@ -5672,6 +5694,94 @@ n/Users/bob/.claude-alt/projects/-Users-bob-project/session.jsonl
             "user-launched `claude --print` must be surfaced",
         );
         assert_eq!(sessions[0].session_id, user_print_sid);
+    }
+
+    #[test]
+    fn test_load_session_drops_no_session_persistence_worker() {
+        // Proxy/SDK hosts run short-lived `claude -p --no-session-persistence`
+        // workers in the same cwd as real sessions. They must not be listed,
+        // must not inflate `pids_per_cwd`, and must not claim a sid, while an
+        // interactive session and a user `claude --print` session survive.
+        let temp = tempfile::tempdir().unwrap();
+        let profile = temp.path().join(".claude");
+        let sessions_dir = profile.join("sessions");
+        let projects = profile.join("projects");
+        let cwd = temp.path().join("repo");
+        std::fs::create_dir_all(&sessions_dir).unwrap();
+        std::fs::create_dir_all(&projects).unwrap();
+        std::fs::create_dir_all(&cwd).unwrap();
+
+        let abtop_pid = 9999u32;
+        let interactive = (7070u32, "interactive-sid", "claude");
+        let user_print = (7071u32, "user-print-sid", "claude --print user-script");
+        let worker = (
+            7072u32,
+            "worker-sid",
+            "claude -p --output-format stream-json --input-format stream-json \
+             --include-partial-messages --verbose --no-session-persistence",
+        );
+
+        let config = ConfigDir::new(profile.clone());
+        let mut process_info = HashMap::new();
+        process_info.insert(
+            abtop_pid,
+            ProcInfo {
+                pid: abtop_pid,
+                ppid: 1,
+                rss_kb: 1024,
+                cpu_pct: 0.0,
+                command: "abtop".to_string(),
+            },
+        );
+        let mut session_paths = Vec::new();
+        for (pid, sid, command) in [interactive, user_print, worker] {
+            let path = sessions_dir.join(format!("{}.json", pid));
+            write_session_file(&path, pid, sid, &cwd);
+            if sid != "worker-sid" {
+                write_transcript(&projects, &cwd, sid, "prompt");
+            }
+            process_info.insert(
+                pid,
+                ProcInfo {
+                    pid,
+                    ppid: 1,
+                    rss_kb: 512,
+                    cpu_pct: 0.0,
+                    command: command.to_string(),
+                },
+            );
+            session_paths.push((path, config.clone()));
+        }
+
+        assert_eq!(
+            ClaudeCollector::find_claude_pids(&process_info, abtop_pid).len(),
+            2,
+            "worker PID must not be a discovery candidate",
+        );
+
+        let mut collector = ClaudeCollector::new();
+        collector.config_dirs = vec![config];
+        let ctx = build_discovery_context(&session_paths, &process_info, abtop_pid);
+        assert_eq!(
+            ctx.pids_per_cwd.get(cwd.to_str().unwrap()).copied(),
+            Some(2),
+            "worker must not inflate pids_per_cwd",
+        );
+        assert!(
+            !ctx.claimed_sids_by_pid.contains_key(&worker.0),
+            "worker PID must not claim a sid",
+        );
+
+        let sessions = collector.load_session_paths(
+            &session_paths,
+            &process_info,
+            &HashMap::new(),
+            &HashMap::new(),
+            &ctx,
+        );
+        let mut sids: Vec<&str> = sessions.iter().map(|s| s.session_id.as_str()).collect();
+        sids.sort_unstable();
+        assert_eq!(sids, vec!["interactive-sid", "user-print-sid"]);
     }
 
     #[test]

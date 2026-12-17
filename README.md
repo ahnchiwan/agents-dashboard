@@ -99,7 +99,7 @@ The top-level tabs are **Agents Dashboard**, **Session Archive**, and **New Sess
 
 ### Agents Dashboard
 
-The sessions table shows one row per session: **AI**, **Status**, **Session Name**, **Model**, **Context**, and **Tokens**. `Working` covers thinking and running tools, `Reply` means the session is waiting for your answer or a permission decision, and `Wait` means it is idle. High quota usage does not change a session's status; usage is shown in the quota panel.
+The sessions table shows one row per session: **AI**, **Status**, **Session Name** (with a `↳N` badge while N subagents are running), **Model**, **Context**, and **Tokens**. `Working` covers thinking and running tools, `Reply` means the session is waiting for your answer or a permission decision, and `Wait` means it is idle. High quota usage does not change a session's status; usage is shown in the quota panel. Ephemeral `claude --no-session-persistence` workers are not listed as sessions, while ordinary user-launched `claude --print` sessions are.
 
 Under the selected session, the detail area shows a read-only chat history in transcript order. The collectors retain the latest 12 messages and at most 80 items per session; the title says `latest N items only` once older ones were dropped. The view wraps to the terminal width, has a scrollbar, and follows the newest item while it is at the bottom. `PgUp` scrolls up and keeps its place as new items arrive; `PgDn` or `End` returns to the bottom. `d` hides or shows the tool calls and results. The timeline (`l`) and file audit (`f`) views replace the chat area while active.
 
